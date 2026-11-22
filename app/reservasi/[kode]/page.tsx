@@ -104,6 +104,20 @@ function formatJamWIB(jamStr: string): string {
   return String(jamStr).slice(0, 5);
 }
 
+async function safeReadJson(res: Response): Promise<any> {
+  const rawText = await res.text();
+  if (!rawText || !rawText.trim()) {
+    throw new Error(
+      `Respons API kosong (HTTP ${res.status}). Pastikan file app/api/reservasi/[kode]/route.ts sudah berisi fungsi GET dan tersimpan.`,
+    );
+  }
+  try {
+    return JSON.parse(rawText);
+  } catch {
+    throw new Error(`Respons API bukan JSON valid (HTTP ${res.status}).`);
+  }
+}
+
 function KontenStrukReservasi() {
   const params = useParams();
   const kode =
@@ -129,7 +143,7 @@ function KontenStrukReservasi() {
     if (!kode) return;
     try {
       const res = await fetch(`/api/reservasi/${encodeURIComponent(kode)}`);
-      const json = await res.json();
+      const json = await safeReadJson(res);
       if (!res.ok || !json.success) {
         throw new Error(json.error || "Reservasi tidak ditemukan.");
       }
@@ -146,6 +160,7 @@ function KontenStrukReservasi() {
     fetchDetailReservasi();
   }, [fetchDetailReservasi]);
 
+  // Simpan juga ke localStorage agar tamu tetap mudah menemukan struknya
   useEffect(() => {
     if (!reservasi?.kodeBooking) return;
     try {
@@ -167,7 +182,7 @@ function KontenStrukReservasi() {
       setLoadingMenu(true);
       try {
         const res = await fetch("/api/menu");
-        const json = await res.json();
+        const json = await safeReadJson(res);
         if (res.ok && json.success) {
           setDaftarMenu(json.data || []);
         }
@@ -238,11 +253,12 @@ function KontenStrukReservasi() {
         },
       );
 
-      const json = await res.json();
+      const json = await safeReadJson(res);
       if (!res.ok || !json.success) {
         throw new Error(json.error || "Gagal menambahkan pesanan.");
       }
 
+      // Perbarui state struk secara real-time dari response server
       if (json.data?.reservasi) {
         setReservasi(json.data.reservasi);
       } else {
@@ -324,7 +340,7 @@ function KontenStrukReservasi() {
   return (
     <div className="min-h-screen bg-[#FFFDF7] text-neutral-900 py-8 px-4 sm:px-6">
       <div className="mx-auto max-w-3xl space-y-5">
-        {/* Bar Navigasi Atas */}
+        {/* Bar Navigasi Atas (disembunyikan saat print) */}
         <div className="flex items-center justify-between gap-3 print:hidden">
           <Link
             href="/reservasi"
@@ -346,18 +362,36 @@ function KontenStrukReservasi() {
 
         {/* Kartu Struk Digital Reservasi */}
         <article className="rounded-2xl border border-neutral-200 bg-white shadow-sm overflow-hidden">
-          {/* Header Status Pembayaran LUNAS */}
-          <div className="border-b border-neutral-100 bg-emerald-50/70 px-6 py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          {/* Header Status Pembayaran */}
+          <div
+            className={`border-b border-neutral-100 px-6 py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+              isLunas ? "bg-emerald-50/70" : "bg-amber-50/80"
+            }`}
+          >
             <div className="flex items-start sm:items-center gap-3">
-              <div className="h-11 w-11 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
-                <CheckCircle2 className="h-6 w-6" />
+              <div
+                className={`h-11 w-11 rounded-xl text-white flex items-center justify-center shrink-0 ${
+                  isLunas ? "bg-emerald-600" : "bg-amber-500"
+                }`}
+              >
+                {isLunas ? (
+                  <CheckCircle2 className="h-6 w-6" />
+                ) : (
+                  <Clock className="h-6 w-6" />
+                )}
               </div>
               <div>
-                <p className="text-xs font-semibold text-emerald-700">
+                <p
+                  className={`text-xs font-semibold ${
+                    isLunas ? "text-emerald-700" : "text-amber-700"
+                  }`}
+                >
                   Struk Digital Resmi · Elevenicious
                 </p>
                 <h1 className="text-xl font-extrabold text-neutral-900">
-                  Reservasi Terkonfirmasi
+                  {isLunas
+                    ? "Reservasi Terkonfirmasi"
+                    : "Menunggu Pembayaran di Kasir"}
                 </h1>
               </div>
             </div>
@@ -370,8 +404,12 @@ function KontenStrukReservasi() {
                     : "bg-amber-100 text-amber-800"
                 }`}
               >
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                {isLunas ? "LUNAS" : reservasi.statusPembayaran}
+                {isLunas ? (
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                ) : (
+                  <Clock className="h-3.5 w-3.5" />
+                )}
+                {isLunas ? "LUNAS" : "BELUM BAYAR · KASIR"}
               </span>
             </div>
           </div>
@@ -539,10 +577,16 @@ function KontenStrukReservasi() {
               <div className="mt-4 flex items-center justify-between rounded-xl bg-neutral-900 px-5 py-4 text-white">
                 <div>
                   <p className="text-xs text-neutral-300">
-                    Total Pembayaran ({isLunas ? "Lunas" : "Tagihan"})
+                    Total Pembayaran ({isLunas ? "Lunas" : "Tagihan Kasir"})
                   </p>
-                  <p className="text-[11px] text-emerald-300 font-medium">
-                    Sudah termasuk konfirmasi meja
+                  <p
+                    className={`text-[11px] font-medium ${
+                      isLunas ? "text-emerald-300" : "text-amber-300"
+                    }`}
+                  >
+                    {isLunas
+                      ? "Sudah termasuk konfirmasi meja"
+                      : "Meja sudah terkunci · Lunasi di meja kasir saat tiba"}
                   </p>
                 </div>
                 <span className="text-xl font-extrabold tabular-nums">
@@ -553,6 +597,7 @@ function KontenStrukReservasi() {
 
             {/* Aturan Pembatalan (No-Cancel Policy) & Tombol Add-On */}
             <div className="border-t border-neutral-100 pt-5 space-y-4 print:hidden">
+              {/* Karena status LUNAS, tombol Cancel disembunyikan/dinonaktifkan sesuai aturan */}
               {isLunas && (
                 <div className="rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-3 flex items-start gap-2.5 text-xs text-neutral-600">
                   <ShieldAlert className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
@@ -568,6 +613,7 @@ function KontenStrukReservasi() {
               )}
 
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+                {/* Hanya tampilkan tombol Batalkan jika BELUM LUNAS */}
                 {!isLunas && reservasi.statusReservasi !== "DIBATALKAN" ? (
                   <button
                     type="button"
@@ -624,6 +670,7 @@ function KontenStrukReservasi() {
               </button>
             </div>
 
+            {/* Pencarian Menu di Modal */}
             <div className="relative mt-3">
               <Search className="h-4 w-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
@@ -646,6 +693,7 @@ function KontenStrukReservasi() {
               </div>
             )}
 
+            {/* Daftar Pilihan Menu */}
             <div className="mt-3 space-y-2.5 overflow-y-auto flex-1 pr-1">
               {loadingMenu ? (
                 <div className="py-8 text-center text-xs text-neutral-500">
@@ -720,6 +768,7 @@ function KontenStrukReservasi() {
               )}
             </div>
 
+            {/* Footer Modal Add-On */}
             <div className="mt-4 border-t border-neutral-100 pt-3">
               <div className="flex items-center justify-between text-sm mb-3">
                 <span className="text-neutral-600">

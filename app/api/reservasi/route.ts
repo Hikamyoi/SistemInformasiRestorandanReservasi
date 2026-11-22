@@ -1,4 +1,5 @@
 // app/api/reservasi/route.ts
+// Fitur 2: Guest Checkout & Pembayaran (Instan Lunas / Bayar di Kasir)
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { StatusReservasi } from "@prisma/client";
@@ -19,11 +20,12 @@ export async function POST(req: Request) {
       tanggal, // 'YYYY-MM-DD'
       jam, // '12:00' atau '12:00:00'
       jamSelesai, // opsional: '14:00'
-      durasiJam = 2, // Default rentang waktu reservasi 2 jam jika jamSelesai tidak dikirim
+      durasiJam = 2, // Default rentang waktu reservasi 2 jam
       jumlahTamu,
       catatan,
       items = [], // Array<{ menuId: string, jumlah: number, catatanKhusus?: string }>
-      userId = null, // Opsional (jika tamu checkout tanpa login bernilai null)
+      userId = null, // Opsional (jika sedang login, jika tamu null)
+      metodePembayaran = "QRIS", // 'QRIS' | 'TRANSFER_VA' | 'KASIR'
     } = body;
 
     // 1. Validasi Input Dasar
@@ -107,7 +109,7 @@ export async function POST(req: Request) {
       );
     }
 
-    // 3. Ambil Data Menu Pre-Order Sebelum Membuka Transaksi (agar transaksi sangat cepat)
+    // 3. Ambil Data Menu Pre-Order Sekaligus Sebelum Membuka Transaksi (agar transaksi cepat)
     const validItems = Array.isArray(items)
       ? (items as ItemMenuPesanan[]).filter(
           (i) => i.menuId && Number(i.jumlah) > 0,
@@ -208,7 +210,10 @@ export async function POST(req: Request) {
           .toUpperCase();
         const kodeBooking = `RSV-${randomCode}`;
 
-        // D. Buat Record Reservasi dengan status pembayaran langsung LUNAS
+        // D. Tentukan status berdasarkan metode pembayaran (Instan Online vs Bayar di Kasir)
+        const isBayarDiKasir =
+          String(metodePembayaran).toUpperCase() === "KASIR";
+
         const reservasiBaru = await tx.reservasi.create({
           data: {
             kodeBooking: kodeBooking,
@@ -222,8 +227,10 @@ export async function POST(req: Request) {
             jumlahTamu: Number(jumlahTamu),
             catatan: catatan?.trim() || null,
             totalBayar: Math.round(totalBayar),
-            statusReservasi: StatusReservasi.DIKONFIRMASI,
-            statusPembayaran: "LUNAS", // Pembayaran langsung lunas sekali jalan
+            statusReservasi: isBayarDiKasir
+              ? StatusReservasi.MENUNGGU_KONFIRMASI
+              : StatusReservasi.DIKONFIRMASI,
+            statusPembayaran: isBayarDiKasir ? "BELUM_BAYAR" : "LUNAS",
             detailMenu: {
               create: detailInserts,
             },
@@ -248,7 +255,7 @@ export async function POST(req: Request) {
         return reservasiBaru;
       },
       {
-        maxWait: 20000, // Tunggu koneksi Supabase hingga 20 detik
+        maxWait: 20000, // Tunggu koneksi Supabase maksimal 20 detik
         timeout: 25000, // Batas eksekusi transaksi 25 detik
       },
     );
@@ -257,7 +264,9 @@ export async function POST(req: Request) {
       {
         success: true,
         message:
-          "Reservasi berhasil dibuat dan pembayaran telah terkonfirmasi LUNAS!",
+          String(metodePembayaran).toUpperCase() === "KASIR"
+            ? "Reservasi berhasil dibuat! Silakan lakukan pembayaran di kasir restoran saat tiba."
+            : "Reservasi berhasil dibuat dan pembayaran telah terkonfirmasi LUNAS!",
         data: hasilReservasi,
       },
       { status: 201 },
@@ -274,6 +283,7 @@ export async function POST(req: Request) {
   }
 }
 
+// Endpoint GET untuk mengambil daftar reservasi (bisa difilter berdasarkan tanggal/userId)
 export async function GET(req: Request) {
   try {
     const { searchParams } = new URL(req.url);

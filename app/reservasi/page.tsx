@@ -23,6 +23,7 @@ import {
   MapPin,
   Search,
   Star,
+  Banknote,
 } from "lucide-react";
 import DenahMeja, {
   type MejaFloorplanItem,
@@ -57,7 +58,8 @@ interface CartItem {
   catatanKhusus: string;
 }
 
-// Daftar lengkap pilihan jam kedatangan setiap 30 menit (10:00 s/d 21:00 WIB)
+// Daftar lengkap pilihan jam setiap 30 menit
+// Jam Kedatangan: 10:00 s/d 21:00 WIB
 const SLOT_JAM_DATANG: string[] = [];
 for (let h = 10; h <= 21; h++) {
   const hh = String(h).padStart(2, "0");
@@ -67,7 +69,7 @@ for (let h = 10; h <= 21; h++) {
   }
 }
 
-// Daftar lengkap pilihan jam selesai setiap 30 menit (10:30 s/d 22:00 WIB)
+// Daftar pilihan jam selesai setiap 30 menit (10:30 s/d 22:00 WIB)
 const SLOT_JAM_TUTUP: string[] = [];
 for (let h = 10; h <= 22; h++) {
   const hh = String(h).padStart(2, "0");
@@ -96,17 +98,20 @@ const rupiah = new Intl.NumberFormat("id-ID", {
 export default function HalamanReservasiPublik() {
   const router = useRouter();
 
+  // State Jadwal & Tamu (diisi di useEffect agar lolos prerender Next.js 16)
   const [tanggal, setTanggal] = useState<string>("");
   const [minTanggal, setMinTanggal] = useState<string>("");
   const [jam, setJam] = useState<string>("12:00");
   const [jamSelesai, setJamSelesai] = useState<string>("14:00");
   const [jumlahTamu, setJumlahTamu] = useState<number>(2);
 
+  // State Meja Real-Time
   const [daftarMeja, setDaftarMeja] = useState<MejaFloorplanItem[]>([]);
   const [loadingMeja, setLoadingMeja] = useState<boolean>(true);
   const [errorMeja, setErrorMeja] = useState<string | null>(null);
   const [selectedMejaId, setSelectedMejaId] = useState<string>("");
 
+  // State Katalog Menu & Keranjang Pre-Order
   const [daftarMenu, setDaftarMenu] = useState<MenuItem[]>([]);
   const [loadingMenu, setLoadingMenu] = useState<boolean>(true);
   const [kategoriAktif, setKategoriAktif] = useState<string>("SEMUA");
@@ -114,17 +119,20 @@ export default function HalamanReservasiPublik() {
   const [keranjang, setKeranjang] = useState<Record<string, CartItem>>({});
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
 
+  // State Data Diri Tamu (Guest Checkout) & Metode Pembayaran
   const [namaPemesan, setNamaPemesan] = useState<string>("");
   const [noHp, setNoHp] = useState<string>("");
   const [catatanReservasi, setCatatanReservasi] = useState<string>("");
-  const [metodeBayar, setMetodeBayar] = useState<"QRIS" | "TRANSFER_VA">(
-    "QRIS",
-  );
+  const [metodeBayar, setMetodeBayar] = useState<
+    "QRIS" | "TRANSFER_VA" | "KASIR"
+  >("QRIS");
 
+  // State Riwayat LocalStorage & Submit
   const [riwayatBookingLokal, setRiwayatBookingLokal] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
+  // Inisialisasi tanggal default & muat riwayat kode booking dari localStorage di client
   useEffect(() => {
     const hariIni = new Date();
     const besok = new Date();
@@ -145,6 +153,7 @@ export default function HalamanReservasiPublik() {
     }
   }, []);
 
+  // Muat katalog menu publik
   useEffect(() => {
     let aktif = true;
     async function loadMenu() {
@@ -180,6 +189,7 @@ export default function HalamanReservasiPublik() {
     }
   };
 
+  // Sinkronisasi ketersediaan meja real-time saat tanggal / jam berubah
   useEffect(() => {
     let aktif = true;
     async function loadMejaTersedia() {
@@ -197,6 +207,7 @@ export default function HalamanReservasiPublik() {
         if (aktif) {
           const list: MejaFloorplanItem[] = json.data?.meja || [];
           setDaftarMeja(list);
+          // Reset pilihan meja jika meja sebelumnya menjadi terisi atau kapasitas kurang
           setSelectedMejaId((prevId) => {
             if (!prevId) return "";
             const masihValid = list.find(
@@ -313,6 +324,7 @@ export default function HalamanReservasiPublik() {
         jamSelesai,
         jumlahTamu,
         catatan: catatanReservasi.trim() || null,
+        metodePembayaran: metodeBayar,
         items: itemKeranjang.map((item) => ({
           menuId: item.menu.id,
           jumlah: item.jumlah,
@@ -339,6 +351,7 @@ export default function HalamanReservasiPublik() {
         throw new Error("Kode booking tidak diterima dari server.");
       }
 
+      // Simpan kodeBooking ke localStorage tamu
       try {
         localStorage.setItem("elevenicious_last_booking", kodeBooking);
         const existingRaw = localStorage.getItem("elevenicious_bookings");
@@ -357,6 +370,7 @@ export default function HalamanReservasiPublik() {
         // Abaikan jika browser memblokir storage
       }
 
+      // Langsung arahkan ke halaman struk/detail reservasi
       router.push(`/reservasi/${encodeURIComponent(kodeBooking)}`);
     } catch (err: any) {
       setSubmitError(err.message || "Terjadi kesalahan pada server.");
@@ -370,6 +384,7 @@ export default function HalamanReservasiPublik() {
       className={`${baloo.variable} ${poppins.variable} min-h-screen bg-[#FFFDF7] text-neutral-900`}
       style={{ fontFamily: "var(--font-poppins), system-ui, sans-serif" }}
     >
+      {/* Top Bar Navigasi Publik */}
       <header className="sticky top-0 z-40 border-b border-amber-100 bg-[#FFFDF7]/95 backdrop-blur-xs">
         <div className="mx-auto max-w-6xl px-4 sm:px-6 h-16 flex items-center justify-between gap-6">
           <Link
@@ -431,6 +446,7 @@ export default function HalamanReservasiPublik() {
       </header>
 
       <main className="mx-auto max-w-6xl px-4 sm:px-6 py-8 sm:py-10">
+        {/* Heading Halaman */}
         <div className="mb-8 flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div className="max-w-2xl">
             <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-neutral-900">
@@ -443,6 +459,7 @@ export default function HalamanReservasiPublik() {
             </p>
           </div>
 
+          {/* Akses Cepat Lacak Booking dari LocalStorage */}
           {riwayatBookingLokal.length > 0 && (
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="text-neutral-500 font-medium inline-flex items-center gap-1">
@@ -462,12 +479,14 @@ export default function HalamanReservasiPublik() {
           )}
         </div>
 
+        {/* Form Utama 2 Kolom */}
         <form
           onSubmit={handleBayarDanKonfirmasi}
           className="grid grid-cols-1 lg:grid-cols-12 gap-7 items-start"
         >
+          {/* Kolom Kiri (Langkah 1 - 4) */}
           <div className="lg:col-span-8 space-y-6">
-            {/* LANGKAH 1 */}
+            {/* LANGKAH 1: Tanggal, Jam, dan Jumlah Tamu */}
             <section className="rounded-2xl border border-neutral-200/90 bg-white p-5 sm:p-6 shadow-xs">
               <div className="flex items-center gap-2.5 mb-4">
                 <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-amber-500 text-xs font-bold text-white tabular-nums">
@@ -579,7 +598,7 @@ export default function HalamanReservasiPublik() {
               </div>
             </section>
 
-            {/* LANGKAH 2 */}
+            {/* LANGKAH 2: Denah Grafis Ruangan & Pemilihan Meja */}
             <section className="rounded-2xl border border-neutral-200/90 bg-white p-5 sm:p-6 shadow-xs">
               <div className="flex items-center justify-between gap-2 mb-4">
                 <div className="flex items-center gap-2.5">
@@ -614,7 +633,7 @@ export default function HalamanReservasiPublik() {
               )}
             </section>
 
-            {/* LANGKAH 3 */}
+            {/* LANGKAH 3: Pilih Menu Makanan & Minuman */}
             <section className="rounded-2xl border border-neutral-200/90 bg-white p-5 sm:p-6 shadow-xs">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
                 <div className="flex items-center gap-2.5">
@@ -631,6 +650,7 @@ export default function HalamanReservasiPublik() {
                   </div>
                 </div>
 
+                {/* Search Menu */}
                 <div className="relative w-full sm:w-56">
                   <Search className="h-4 w-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
@@ -643,6 +663,7 @@ export default function HalamanReservasiPublik() {
                 </div>
               </div>
 
+              {/* Tab Filter Kategori */}
               <div className="flex items-center gap-1.5 overflow-x-auto pb-3 mb-4 border-b border-neutral-100">
                 {daftarKategori.map((kat) => (
                   <button
@@ -660,6 +681,7 @@ export default function HalamanReservasiPublik() {
                 ))}
               </div>
 
+              {/* Grid Katalog Menu */}
               {loadingMenu ? (
                 <div className="py-10 text-center text-sm text-neutral-500">
                   <Loader2 className="h-5 w-5 animate-spin mx-auto mb-2 text-amber-500" />
@@ -690,7 +712,6 @@ export default function HalamanReservasiPublik() {
                             {showFallbackImg ? (
                               <UtensilsCrossed className="h-6 w-6 text-amber-500" />
                             ) : (
-                              // eslint-disable-next-line @next/next/no-img-element
                               <img
                                 src={menu.fotoUrl!}
                                 alt={menu.namaMenu}
@@ -787,7 +808,7 @@ export default function HalamanReservasiPublik() {
               )}
             </section>
 
-            {/* LANGKAH 4 */}
+            {/* LANGKAH 4: Data Diri Pemesan (Guest Checkout) */}
             <section className="rounded-2xl border border-neutral-200/90 bg-white p-5 sm:p-6 shadow-xs">
               <div className="flex items-center gap-2.5 mb-4">
                 <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-amber-500 text-xs font-bold text-white tabular-nums">
@@ -868,6 +889,7 @@ export default function HalamanReservasiPublik() {
             </section>
           </div>
 
+          {/* Kolom Kanan: Ringkasan & Konfirmasi Pembayaran */}
           <aside className="lg:col-span-4 lg:sticky lg:top-24">
             <div className="rounded-2xl border border-neutral-200 bg-white p-5 sm:p-6 shadow-sm space-y-5">
               <div>
@@ -875,10 +897,13 @@ export default function HalamanReservasiPublik() {
                   Ringkasan &amp; Pembayaran
                 </h2>
                 <p className="text-xs text-neutral-500 mt-0.5">
-                  Konfirmasi pembayaran sekali jalan langsung berstatus LUNAS.
+                  {metodeBayar === "KASIR"
+                    ? "Booking dikunci sekarang, pelunasan tagihan dilakukan di kasir restoran."
+                    : "Konfirmasi pembayaran sekali jalan langsung berstatus LUNAS."}
                 </p>
               </div>
 
+              {/* Detail Jadwal & Meja Terpilih */}
               <div className="space-y-2.5 text-sm border-y border-neutral-100 py-4">
                 <div className="flex justify-between gap-2">
                   <span className="text-neutral-500">Jadwal</span>
@@ -915,6 +940,7 @@ export default function HalamanReservasiPublik() {
                 </div>
               </div>
 
+              {/* Daftar Item Menu */}
               <div>
                 <div className="flex items-center justify-between text-xs font-semibold text-neutral-600 mb-2">
                   <span>Pesanan Menu ({totalQtyMenu} item)</span>
@@ -950,15 +976,16 @@ export default function HalamanReservasiPublik() {
                 )}
               </div>
 
+              {/* Pilihan Metode Pembayaran (Online Lunas vs Bayar di Kasir) */}
               <div className="border-t border-neutral-100 pt-4 space-y-2.5">
                 <p className="text-xs font-semibold text-neutral-700">
-                  Metode Pembayaran Instan
+                  Metode Pembayaran
                 </p>
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
                     onClick={() => setMetodeBayar("QRIS")}
-                    className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                    className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition cursor-pointer ${
                       metodeBayar === "QRIS"
                         ? "border-amber-500 bg-amber-50 text-amber-800"
                         : "border-neutral-200 bg-white text-neutral-600 hover:bg-neutral-50"
@@ -970,7 +997,7 @@ export default function HalamanReservasiPublik() {
                   <button
                     type="button"
                     onClick={() => setMetodeBayar("TRANSFER_VA")}
-                    className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                    className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition cursor-pointer ${
                       metodeBayar === "TRANSFER_VA"
                         ? "border-amber-500 bg-amber-50 text-amber-800"
                         : "border-neutral-200 bg-white text-neutral-600 hover:bg-neutral-50"
@@ -979,8 +1006,21 @@ export default function HalamanReservasiPublik() {
                     <Building2 className="h-4 w-4" />
                     Transfer VA
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setMetodeBayar("KASIR")}
+                    className={`col-span-2 flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-semibold transition cursor-pointer ${
+                      metodeBayar === "KASIR"
+                        ? "border-amber-500 bg-amber-50 text-amber-800"
+                        : "border-neutral-200 bg-white text-neutral-600 hover:bg-neutral-50"
+                    }`}
+                  >
+                    <Banknote className="h-4 w-4" />
+                    Bayar Offline di Kasir (Saat Tiba)
+                  </button>
                 </div>
 
+                {/* Info Metode Pembayaran */}
                 <div className="rounded-xl bg-neutral-50 border border-neutral-200/80 p-3 text-xs text-neutral-600">
                   {metodeBayar === "QRIS" ? (
                     <div className="flex items-center gap-3">
@@ -997,7 +1037,7 @@ export default function HalamanReservasiPublik() {
                         </p>
                       </div>
                     </div>
-                  ) : (
+                  ) : metodeBayar === "TRANSFER_VA" ? (
                     <div>
                       <p className="font-semibold text-neutral-800">
                         Virtual Account Otomatis
@@ -1006,10 +1046,24 @@ export default function HalamanReservasiPublik() {
                         BCA / Mandiri VA · 88011 0812 3456
                       </p>
                     </div>
+                  ) : (
+                    <div className="flex items-start gap-2.5">
+                      <Banknote className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="font-semibold text-neutral-800">
+                          Bayar di Kasir Restoran
+                        </p>
+                        <p className="text-[11px] text-neutral-500 mt-0.5">
+                          Tagihan masuk ke Mesin Kasir POS (status BELUM BAYAR)
+                          untuk dilunasi Tunai / QRIS / Kartu saat Anda datang.
+                        </p>
+                      </div>
+                    </div>
                   )}
                 </div>
               </div>
 
+              {/* Total Bayar */}
               <div className="border-t border-neutral-200 pt-4 flex items-center justify-between">
                 <span className="text-sm font-semibold text-neutral-700">
                   Total Pembayaran
@@ -1019,6 +1073,7 @@ export default function HalamanReservasiPublik() {
                 </span>
               </div>
 
+              {/* Pesan Error Validasi / Anti-Double Booking */}
               {submitError && (
                 <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700 flex items-start gap-2">
                   <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
@@ -1026,6 +1081,7 @@ export default function HalamanReservasiPublik() {
                 </div>
               )}
 
+              {/* Tombol Utama Checkout */}
               <button
                 type="submit"
                 disabled={submitting || loadingMeja}
@@ -1034,20 +1090,34 @@ export default function HalamanReservasiPublik() {
                 {submitting ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Memproses Pembayaran...
+                    {metodeBayar === "KASIR"
+                      ? "Mengunci Meja..."
+                      : "Memproses Pembayaran..."}
                   </>
                 ) : (
                   <>
                     <CheckCircle2 className="h-4 w-4" />
-                    Bayar &amp; Konfirmasi Reservasi
+                    {metodeBayar === "KASIR"
+                      ? "Konfirmasi & Bayar di Kasir"
+                      : "Bayar & Konfirmasi Reservasi"}
                   </>
                 )}
               </button>
 
               <p className="text-[11px] text-center text-neutral-500 leading-relaxed">
-                Dengan mengklik konfirmasi, status reservasi langsung menjadi{" "}
-                <strong className="text-neutral-700">LUNAS</strong> dan meja
-                terkunci eksklusif untuk Anda.
+                {metodeBayar === "KASIR" ? (
+                  <>
+                    Meja langsung terkunci dengan status{" "}
+                    <strong className="text-neutral-700">BELUM BAYAR</strong>{" "}
+                    dan siap dilunasi di kasir restoran.
+                  </>
+                ) : (
+                  <>
+                    Dengan mengklik konfirmasi, status reservasi langsung
+                    menjadi <strong className="text-neutral-700">LUNAS</strong>{" "}
+                    dan meja terkunci eksklusif untuk Anda.
+                  </>
+                )}
               </p>
             </div>
           </aside>
