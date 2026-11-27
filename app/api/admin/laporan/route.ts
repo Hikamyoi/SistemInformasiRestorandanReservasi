@@ -3,11 +3,11 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 
 export async function GET(req: Request) {
-  try {
-    const { searchParams } = new URL(req.url);
-    const startDate = searchParams.get("startDate"); // YYYY-MM-DD
-    const endDate = searchParams.get("endDate"); // YYYY-MM-DD
+  const { searchParams } = new URL(req.url);
+  const startDate = searchParams.get("startDate"); // YYYY-MM-DD
+  const endDate = searchParams.get("endDate"); // YYYY-MM-DD
 
+  try {
     const whereClause: any = {
       statusPembayaran: "LUNAS",
       statusReservasi: { not: "DIBATALKAN" },
@@ -92,6 +92,9 @@ export async function GET(req: Request) {
       },
     });
   } catch (error: any) {
+    if (error?.digest === "NEXT_PRERENDER_INTERRUPTED") {
+      throw error;
+    }
     console.error("Error GET /api/admin/laporan:", error);
     return NextResponse.json(
       {

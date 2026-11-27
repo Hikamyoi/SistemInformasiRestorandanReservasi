@@ -1,5 +1,4 @@
 // app/api/reservasi/route.ts
-// Fitur 2: Guest Checkout & Pembayaran Sekali Jalan (Direct Lunas)
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getCurrentUser } from "@/lib/auth";
@@ -18,17 +17,16 @@ export async function POST(req: Request) {
       namaPemesan,
       noHp,
       mejaId,
-      tanggal, // 'YYYY-MM-DD'
-      jam, // '12:00' atau '12:00:00'
-      jamSelesai, // opsional: '14:00'
-      durasiJam = 2, // Default rentang waktu reservasi 2 jam
+      tanggal,
+      jam,
+      jamSelesai,
+      durasiJam = 2,
       jumlahTamu,
       catatan,
-      items = [], // Array<{ menuId: string, jumlah: number, catatanKhusus?: string }>
-      metodePembayaran = "QRIS", // 'QRIS' | 'TRANSFER_VA' | 'KASIR'
+      items = [],
+      metodePembayaran = "QRIS",
     } = body;
 
-    // 1. Validasi Input Dasar
     if (!namaPemesan || !noHp || !mejaId || !tanggal || !jam || !jumlahTamu) {
       return NextResponse.json(
         {
@@ -47,7 +45,6 @@ export async function POST(req: Request) {
       );
     }
 
-    // 2. Parse Tanggal & Rentang Waktu
     const targetTanggal = new Date(tanggal);
     if (isNaN(targetTanggal.getTime())) {
       return NextResponse.json(
@@ -109,7 +106,6 @@ export async function POST(req: Request) {
       );
     }
 
-    // 3. Ambil Data Menu Pre-Order Sekaligus Sebelum Membuka Transaksi (agar transaksi cepat)
     const validItems = Array.isArray(items)
       ? (items as ItemMenuPesanan[]).filter(
           (i) => i.menuId && Number(i.jumlah) > 0,
@@ -159,20 +155,17 @@ export async function POST(req: Request) {
         detailInserts.push({
           menuId: item.menuId,
           jumlah: Number(item.jumlah),
-          subtotal: subtotal,
+          subtotal,
           catatanKhusus: item.catatanKhusus || null,
         });
       }
     }
 
-    // 4. Ambil user yang sedang login dari cookie sesi (server-side) agar reservasi muncul di /dashboard
     const sessionUser = await getCurrentUser().catch(() => null);
     const resolvedUserId = sessionUser?.userId ?? null;
 
-    // 5. Eksekusi Atomic Prisma Transaction untuk Mencegah Double Booking (Race Condition)
     const hasilReservasi = await prisma.$transaction(
       async (tx) => {
-        // A. Validasi Meja
         const meja = await tx.meja.findUnique({ where: { id: mejaId } });
         if (!meja) {
           throw new Error("Meja yang dipilih tidak ditemukan dalam sistem.");
@@ -188,10 +181,9 @@ export async function POST(req: Request) {
           );
         }
 
-        // B. Cek Benturan Jadwal (Anti-Double Booking)
         const benturan = await tx.reservasi.findFirst({
           where: {
-            mejaId: mejaId,
+            mejaId,
             tanggal: targetTanggal,
             statusReservasi: { not: StatusReservasi.DIBATALKAN },
             AND: [
@@ -207,24 +199,22 @@ export async function POST(req: Request) {
           );
         }
 
-        // C. Generate Kode Booking Unik (Format: RSV-XXXXXX)
         const randomCode = Math.random()
           .toString(36)
           .substring(2, 8)
           .toUpperCase();
         const kodeBooking = `RSV-${randomCode}`;
 
-        // Tentukan status awal (baik QRIS Midtrans maupun Kasir dimulai BELUM_BAYAR sampai terkonfirmasi)
         const metodeUpper = String(metodePembayaran).toUpperCase();
         const isDirectInstant = metodeUpper === "TRANSFER_VA";
 
         const reservasiBaru = await tx.reservasi.create({
           data: {
-            kodeBooking: kodeBooking,
-            userId: resolvedUserId, // Terhubung ke akun jika login, atau null untuk tamu / guest checkout
+            kodeBooking,
+            userId: resolvedUserId,
             namaPemesan: namaPemesan.trim(),
             noHp: noHp.trim(),
-            mejaId: mejaId,
+            mejaId,
             tanggal: targetTanggal,
             jamMulai: targetMulai,
             jamSelesai: targetSelesai,
@@ -259,8 +249,8 @@ export async function POST(req: Request) {
         return reservasiBaru;
       },
       {
-        maxWait: 20000, // Tunggu koneksi Supabase maksimal 20 detik
-        timeout: 25000, // Batas eksekusi transaksi 25 detik
+        maxWait: 20000,
+        timeout: 25000,
       },
     );
 
@@ -296,14 +286,13 @@ function isUuidString(value: string): boolean {
   );
 }
 
-// Endpoint GET untuk mengambil daftar reservasi atau detail 1 reservasi (via ?reservationId=...)
 export async function GET(req: Request) {
-  try {
-    const { searchParams } = new URL(req.url);
-    const reservationId = searchParams.get("reservationId")?.trim();
-    const userId = searchParams.get("userId");
-    const tanggal = searchParams.get("tanggal");
+  const { searchParams } = new URL(req.url);
+  const reservationId = searchParams.get("reservationId")?.trim();
+  const userId = searchParams.get("userId");
+  const tanggal = searchParams.get("tanggal");
 
+  try {
     if (reservationId) {
       const reservasi = await prisma.reservasi.findFirst({
         where: isUuidString(reservationId)
@@ -352,6 +341,9 @@ export async function GET(req: Request) {
 
     return NextResponse.json({ success: true, data });
   } catch (err: any) {
+    if (err?.digest === "NEXT_PRERENDER_INTERRUPTED") {
+      throw err;
+    }
     return NextResponse.json(
       { success: false, error: err.message },
       { status: 500 },

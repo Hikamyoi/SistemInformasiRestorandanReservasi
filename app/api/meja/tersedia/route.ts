@@ -3,14 +3,14 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 
 export async function GET(req: Request) {
-  try {
-    const { searchParams } = new URL(req.url);
-    const tanggalStr = searchParams.get("tanggal"); // format: 'YYYY-MM-DD'
-    const jamStr = searchParams.get("jam"); // format: '12:00' atau '12:00:00'
-    const jamSelesaiStr = searchParams.get("jamSelesai"); // opsional: '14:00'
-    const ruangan = searchParams.get("ruangan");
-    const durasiJam = Number(searchParams.get("durasi") || 2);
+  const { searchParams } = new URL(req.url);
+  const tanggalStr = searchParams.get("tanggal"); // format: 'YYYY-MM-DD'
+  const jamStr = searchParams.get("jam"); // format: '12:00' atau '12:00:00'
+  const jamSelesaiStr = searchParams.get("jamSelesai"); // opsional: '14:00'
+  const ruangan = searchParams.get("ruangan"); // opsional: 'INDOOR_NON_SMOKING' | 'OUTDOOR_SMOKING' | 'VIP_NON_SMOKING'
+  const durasiJam = Number(searchParams.get("durasi") || 2); // default slot 2 jam
 
+  try {
     if (!tanggalStr || !jamStr) {
       return NextResponse.json(
         {
@@ -161,9 +161,7 @@ export async function GET(req: Request) {
         filter: {
           tanggal: tanggalStr,
           jamMulai: `${pad(jamNum)}:${pad(menitNum)}`,
-          jamSelesai: `${pad(targetSelesai.getUTCHours())}:${pad(
-            targetSelesai.getUTCMinutes(),
-          )}`,
+          jamSelesai: `${pad(targetSelesai.getUTCHours())}:${pad(targetSelesai.getUTCMinutes())}`,
           durasiJam:
             (targetSelesai.getTime() - targetMulai.getTime()) /
             (60 * 60 * 1000),
@@ -175,6 +173,9 @@ export async function GET(req: Request) {
       },
     });
   } catch (error: any) {
+    if (error?.digest === "NEXT_PRERENDER_INTERRUPTED") {
+      throw error;
+    }
     console.error("Error GET /api/meja/tersedia:", error);
     return NextResponse.json(
       {
