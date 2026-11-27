@@ -309,6 +309,7 @@ export default function AdminDashboard() {
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
   const [actionLoading, setActionLoading] = useState(false);
+  const [fetchErrors, setFetchErrors] = useState<string[]>([]);
   const [toast, setToast] = useState<{
     type: "success" | "error";
     message: string;
@@ -349,38 +350,64 @@ export default function AdminDashboard() {
     setTimeout(() => setToast(null), 3000);
   };
 
-  // Fetch Data Menu, Meja, dan Reservasi dari Database
+  // Fetch Data Menu, Meja, dan Reservasi dari Database (berurutan agar aman dari batas koneksi pooler)
   const fetchData = async () => {
     setLoading(true);
-    try {
-      const [resMenu, resMeja, resReservasi] = await Promise.all([
-        fetch("/api/admin/menu"),
-        fetch("/api/admin/meja"),
-        fetch("/api/admin/reservasi"),
-      ]);
+    setFetchErrors([]);
+    const errors: string[] = [];
 
+    try {
+      // 1. Ambil Data Menu
+      const resMenu = await fetch("/api/admin/menu", { cache: "no-store" });
       if (resMenu.ok) {
         const json = await resMenu.json();
-        const menuList = json.data || [];
+        const menuList: Menu[] = Array.isArray(json)
+          ? json
+          : json.data || json.menus || json.menu || [];
         setMenus(menuList);
 
-        const catsMap = new Map<string, string>();
-        menuList.forEach((m: Menu) => {
-          if (m.kategori?.id && m.kategori?.namaKategori) {
-            catsMap.set(m.kategori.id, m.kategori.namaKategori);
-          }
-        });
-        const extractedCats = Array.from(catsMap.entries()).map(
-          ([id, namaKategori]) => ({ id, namaKategori }),
+        if (Array.isArray(json.categories) && json.categories.length > 0) {
+          setCategories(json.categories);
+        } else {
+          const catsMap = new Map<string, string>();
+          menuList.forEach((m: Menu) => {
+            if (m.kategori?.id && m.kategori?.namaKategori) {
+              catsMap.set(m.kategori.id, m.kategori.namaKategori);
+            }
+          });
+          setCategories(
+            Array.from(catsMap.entries()).map(([id, namaKategori]) => ({
+              id,
+              namaKategori,
+            })),
+          );
+        }
+      } else {
+        const errJson = await resMenu.json().catch(() => ({}));
+        errors.push(
+          `Kelola Menu: ${errJson.message || errJson.error || `HTTP ${resMenu.status}`}`,
         );
-        setCategories(extractedCats);
       }
 
+      // 2. Ambil Data Meja
+      const resMeja = await fetch("/api/admin/meja", { cache: "no-store" });
       if (resMeja.ok) {
         const json = await resMeja.json();
-        setMejas(json.data || []);
+        const mejaList: Meja[] = Array.isArray(json)
+          ? json
+          : json.data || json.mejas || json.meja || [];
+        setMejas(mejaList);
+      } else {
+        const errJson = await resMeja.json().catch(() => ({}));
+        errors.push(
+          `Kelola Meja: ${errJson.message || errJson.error || `HTTP ${resMeja.status}`}`,
+        );
       }
 
+      // 3. Ambil Data Reservasi
+      const resReservasi = await fetch("/api/admin/reservasi", {
+        cache: "no-store",
+      });
       if (resReservasi.ok) {
         const json = await resReservasi.json();
         const list = Array.isArray(json)
@@ -389,15 +416,20 @@ export default function AdminDashboard() {
         setReservasis(list);
       } else {
         const errJson = await resReservasi.json().catch(() => ({}));
-        showToast(
-          errJson.error ||
-            `Gagal memuat data reservasi (HTTP ${resReservasi.status})`,
-          "error",
+        errors.push(
+          `Reservasi: ${errJson.message || errJson.error || `HTTP ${resReservasi.status}`}`,
         );
+      }
+
+      if (errors.length > 0) {
+        setFetchErrors(errors);
+        showToast(errors[0], "error");
       }
     } catch (err) {
       console.error(err);
-      showToast("Gagal memuat data dari server", "error");
+      const msg = "Gagal terhubung ke server untuk memuat data admin";
+      setFetchErrors([msg]);
+      showToast(msg, "error");
     } finally {
       setLoading(false);
     }
@@ -778,6 +810,20 @@ export default function AdminDashboard() {
               <span>Segarkan Data</span>
             </button>
           </div>
+
+          {fetchErrors.length > 0 && (
+            <div className="mb-5 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                <div className="space-y-0.5">
+                  <p className="font-semibold">Sebagian data gagal dimuat:</p>
+                  {fetchErrors.map((errMsg, idx) => (
+                    <p key={idx}>{errMsg}</p>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* RINGKASAN KARTU STATISTIK (SECARA DINAMIS) */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">

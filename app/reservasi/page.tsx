@@ -1,8 +1,15 @@
 "use client";
 
-import React, { useState, useEffect, useMemo } from "react";
+import React, {
+  useState,
+  useEffect,
+  useMemo,
+  useCallback,
+  Suspense,
+} from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import Script from "next/script";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Baloo_2, Poppins } from "next/font/google";
 import {
   Calendar,
@@ -12,7 +19,6 @@ import {
   User,
   Phone,
   QrCode,
-  Building2,
   ArrowLeft,
   Plus,
   Minus,
@@ -24,12 +30,37 @@ import {
   Search,
   Star,
   Banknote,
+  Lock,
+  Eye,
 } from "lucide-react";
 import DenahMeja, {
   type MejaFloorplanItem,
   getKeteranganViewMeja,
   getLabelRuangan,
 } from "@/components/DenahMeja";
+
+interface MidtransSnapResult {
+  order_id?: string;
+  transaction_status?: string;
+  status_code?: string;
+  gross_amount?: string;
+}
+
+declare global {
+  interface Window {
+    snap?: {
+      pay: (
+        token: string,
+        options?: {
+          onSuccess?: (result: MidtransSnapResult) => void;
+          onPending?: (result: MidtransSnapResult) => void;
+          onError?: (result: MidtransSnapResult) => void;
+          onClose?: () => void;
+        },
+      ) => void;
+    };
+  }
+}
 
 const baloo = Baloo_2({
   subsets: ["latin"],
@@ -56,6 +87,40 @@ interface CartItem {
   menu: MenuItem;
   jumlah: number;
   catatanKhusus: string;
+}
+
+interface ReservasiAwalData {
+  id: string;
+  kodeBooking: string;
+  namaPemesan: string;
+  noHp: string;
+  mejaId: string;
+  tanggal: string;
+  jamMulai: string;
+  jamSelesai: string;
+  jumlahTamu: number;
+  statusReservasi: string;
+  statusPembayaran: string;
+  totalBayar: number;
+  catatan?: string | null;
+  meja: {
+    id: string;
+    nomorMeja: string;
+    kapasitas: number;
+    ruangan: string;
+    viewMeja?: string | null;
+    lokasiArea?: string | null;
+  };
+  detailMenu: {
+    id: string;
+    jumlah: number;
+    subtotal: number | string;
+    menu: {
+      id: string;
+      namaMenu: string;
+      harga: number | string;
+    };
+  }[];
 }
 
 // Daftar lengkap pilihan jam setiap 30 menit
@@ -89,16 +154,90 @@ function defaultJamSelesai(jamMulaiStr: string): string {
   return `${hh}:${mm}`;
 }
 
+function extractTanggalISO(tglStr: string): string {
+  const d = new Date(tglStr);
+  if (!isNaN(d.getTime())) return d.toISOString().split("T")[0];
+  return String(tglStr).slice(0, 10);
+}
+
+function extractJamHHMM(jamStr: string): string {
+  if (!jamStr) return "12:00";
+  const d = new Date(jamStr);
+  if (!isNaN(d.getTime())) {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+  }
+  return String(jamStr).slice(0, 5);
+}
+
 const rupiah = new Intl.NumberFormat("id-ID", {
   style: "currency",
   currency: "IDR",
   maximumFractionDigits: 0,
 });
 
-export default function HalamanReservasiPublik() {
-  const router = useRouter();
+const MIDTRANS_SNAP_JS_URL = "https://app.sandbox.midtrans.com/snap/snap.js";
 
-  // State Jadwal & Tamu (diisi di useEffect agar lolos prerender Next.js 16)
+async function ensureMidtransSnapLoaded(): Promise<void> {
+  if (typeof window === "undefined") return;
+  if (window.snap && typeof window.snap.pay === "function") return;
+
+  const clientKey = process.env.NEXT_PUBLIC_MIDTRANS_CLIENT_KEY || "";
+
+  await new Promise<void>((resolve, reject) => {
+    const existingScript = document.querySelector<HTMLScriptElement>(
+      `script[src="${MIDTRANS_SNAP_JS_URL}"]`,
+    );
+
+    const waitUntilReady = () => {
+      const started = Date.now();
+      const timer = window.setInterval(() => {
+        if (window.snap && typeof window.snap.pay === "function") {
+          window.clearInterval(timer);
+          resolve();
+        } else if (Date.now() - started > 8000) {
+          window.clearInterval(timer);
+          reject(
+            new Error(
+              "Popup pembayaran Midtrans Snap belum siap. Muat ulang halaman lalu coba kembali.",
+            ),
+          );
+        }
+      }, 100);
+    };
+
+    if (existingScript) {
+      waitUntilReady();
+      return;
+    }
+
+    const script = document.createElement("script");
+    script.src = MIDTRANS_SNAP_JS_URL;
+    script.setAttribute("data-client-key", clientKey);
+    script.async = true;
+    script.onload = () => waitUntilReady();
+    script.onerror = () =>
+      reject(new Error("Gagal memuat script Midtrans Snap Sandbox."));
+    document.body.appendChild(script);
+  });
+}
+
+function KontenHalamanReservasi() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+
+  const modeQuery = (searchParams.get("mode") || "").toLowerCase();
+  const reservationIdQuery = (searchParams.get("reservationId") || "").trim();
+  const isAddonMode = modeQuery === "addon" && Boolean(reservationIdQuery);
+
+  // State Mode Add-On
+  const [reservasiAwal, setReservasiAwal] = useState<ReservasiAwalData | null>(
+    null,
+  );
+  const [loadingAddonInit, setLoadingAddonInit] = useState<boolean>(false);
+  const [errorAddonInit, setErrorAddonInit] = useState<string | null>(null);
+
+  // State Jadwal & Tamu
   const [tanggal, setTanggal] = useState<string>("");
   const [minTanggal, setMinTanggal] = useState<string>("");
   const [jam, setJam] = useState<string>("12:00");
@@ -111,7 +250,7 @@ export default function HalamanReservasiPublik() {
   const [errorMeja, setErrorMeja] = useState<string | null>(null);
   const [selectedMejaId, setSelectedMejaId] = useState<string>("");
 
-  // State Katalog Menu & Keranjang Pre-Order
+  // State Katalog Menu & Keranjang Pre-Order / Add-On
   const [daftarMenu, setDaftarMenu] = useState<MenuItem[]>([]);
   const [loadingMenu, setLoadingMenu] = useState<boolean>(true);
   const [kategoriAktif, setKategoriAktif] = useState<string>("SEMUA");
@@ -119,26 +258,32 @@ export default function HalamanReservasiPublik() {
   const [keranjang, setKeranjang] = useState<Record<string, CartItem>>({});
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
 
-  // State Data Diri Tamu (Guest Checkout) & Metode Pembayaran
+  // State Data Diri Tamu & Metode Pembayaran
   const [namaPemesan, setNamaPemesan] = useState<string>("");
   const [noHp, setNoHp] = useState<string>("");
   const [catatanReservasi, setCatatanReservasi] = useState<string>("");
-  const [metodeBayar, setMetodeBayar] = useState<
-    "QRIS" | "TRANSFER_VA" | "KASIR"
-  >("QRIS");
+  const [metodeBayar, setMetodeBayar] = useState<"QRIS" | "KASIR">("QRIS");
 
-  // State Riwayat LocalStorage & Submit
+  // State Riwayat LocalStorage, Submit & Pending Midtrans
   const [riwayatBookingLokal, setRiwayatBookingLokal] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [verifyingPayment, setVerifyingPayment] = useState<boolean>(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [pendingQris, setPendingQris] = useState<{
+    kodeBooking: string;
+    snapToken: string;
+    orderId: string;
+  } | null>(null);
 
-  // Inisialisasi tanggal default & muat riwayat kode booking dari localStorage di client
+  // Inisialisasi tanggal default & riwayat kode booking dari localStorage
   useEffect(() => {
     const hariIni = new Date();
     const besok = new Date();
     besok.setDate(hariIni.getDate() + 1);
     setMinTanggal(hariIni.toISOString().split("T")[0]);
-    setTanggal((prev) => prev || besok.toISOString().split("T")[0]);
+    if (!isAddonMode) {
+      setTanggal((prev) => prev || besok.toISOString().split("T")[0]);
+    }
 
     try {
       const savedList = localStorage.getItem("elevenicious_bookings");
@@ -151,7 +296,71 @@ export default function HalamanReservasiPublik() {
     } catch {
       // Abaikan jika localStorage tidak tersedia
     }
-  }, []);
+  }, [isAddonMode]);
+
+  // Jika mode=addon, muat data reservasi awal dan kunci jadwal, meja, & pemesan
+  useEffect(() => {
+    if (!isAddonMode || !reservationIdQuery) {
+      setReservasiAwal(null);
+      setErrorAddonInit(null);
+      return;
+    }
+
+    let aktif = true;
+    async function loadReservasiAwal() {
+      setLoadingAddonInit(true);
+      setErrorAddonInit(null);
+      try {
+        const res = await fetch(
+          `/api/reservasi?reservationId=${encodeURIComponent(reservationIdQuery)}`,
+        );
+        const json = await res.json();
+        if (!res.ok || !json.success || !json.data) {
+          throw new Error(json.error || "Data reservasi awal tidak ditemukan.");
+        }
+
+        const data: ReservasiAwalData = json.data;
+        if (data.statusReservasi === "DIBATALKAN") {
+          throw new Error(
+            "Reservasi ini sudah dibatalkan sehingga tidak dapat menambah menu.",
+          );
+        }
+        if (data.statusReservasi === "SELESAI") {
+          throw new Error(
+            "Reservasi ini sudah selesai dan tidak dapat menerima add-on baru.",
+          );
+        }
+
+        if (!aktif) return;
+        setReservasiAwal(data);
+        setTanggal(extractTanggalISO(data.tanggal));
+        setJam(extractJamHHMM(data.jamMulai));
+        setJamSelesai(extractJamHHMM(data.jamSelesai));
+        setJumlahTamu(data.jumlahTamu);
+        setSelectedMejaId(data.mejaId);
+        setNamaPemesan(data.namaPemesan);
+        setNoHp(data.noHp);
+        setCatatanReservasi(data.catatan || "");
+        setMetodeBayar("QRIS");
+        setLoadingMeja(false);
+      } catch (err: unknown) {
+        if (aktif) {
+          const msg =
+            err instanceof Error
+              ? err.message
+              : "Gagal memuat data reservasi awal.";
+          setErrorAddonInit(msg);
+        }
+      } finally {
+        if (aktif) setLoadingAddonInit(false);
+      }
+    }
+
+    loadReservasiAwal();
+    return () => {
+      aktif = false;
+    };
+  }, [isAddonMode, reservationIdQuery]);
 
   // Muat katalog menu publik
   useEffect(() => {
@@ -177,20 +386,28 @@ export default function HalamanReservasiPublik() {
   }, []);
 
   // Opsi jam selesai hanya menampilkan jam yang lebih besar dari jam kedatangan
-  const opsiJamSelesai = useMemo(
-    () => SLOT_JAM_TUTUP.filter((s) => keMenit(s) > keMenit(jam)),
-    [jam],
-  );
+  const opsiJamSelesai = useMemo(() => {
+    const filtered = SLOT_JAM_TUTUP.filter((s) => keMenit(s) > keMenit(jam));
+    if (jamSelesai && !filtered.includes(jamSelesai)) {
+      return [jamSelesai, ...filtered];
+    }
+    return filtered;
+  }, [jam, jamSelesai]);
 
   const handleUbahJamDatang = (jamBaru: string) => {
+    if (isAddonMode) return;
     setJam(jamBaru);
     if (keMenit(jamSelesai) <= keMenit(jamBaru)) {
       setJamSelesai(defaultJamSelesai(jamBaru));
     }
   };
 
-  // Sinkronisasi ketersediaan meja real-time saat tanggal / jam berubah
+  // Sinkronisasi ketersediaan meja real-time saat tanggal / jam berubah (hanya mode reservasi baru)
   useEffect(() => {
+    if (isAddonMode) {
+      setLoadingMeja(false);
+      return;
+    }
     let aktif = true;
     async function loadMejaTersedia() {
       if (!tanggal || !jam || !jamSelesai) return;
@@ -207,7 +424,6 @@ export default function HalamanReservasiPublik() {
         if (aktif) {
           const list: MejaFloorplanItem[] = json.data?.meja || [];
           setDaftarMeja(list);
-          // Reset pilihan meja jika meja sebelumnya menjadi terisi atau kapasitas kurang
           setSelectedMejaId((prevId) => {
             if (!prevId) return "";
             const masihValid = list.find(
@@ -217,14 +433,18 @@ export default function HalamanReservasiPublik() {
             return masihValid ? prevId : "";
           });
         }
-      } catch (err: any) {
-        if (aktif) setErrorMeja(err.message || "Gagal memuat data meja.");
+      } catch (err: unknown) {
+        if (aktif) {
+          const msg =
+            err instanceof Error ? err.message : "Gagal memuat data meja.";
+          setErrorMeja(msg);
+        }
       } finally {
         if (aktif) setLoadingMeja(false);
       }
     }
     loadMejaTersedia();
-  }, [tanggal, jam, jamSelesai, jumlahTamu]);
+  }, [tanggal, jam, jamSelesai, jumlahTamu, isAddonMode]);
 
   const daftarKategori = useMemo(() => {
     const unik = Array.from(new Set(daftarMenu.map((m) => m.kategori)));
@@ -242,10 +462,15 @@ export default function HalamanReservasiPublik() {
     });
   }, [daftarMenu, kategoriAktif, kataCariMenu]);
 
-  const mejaTerpilih = useMemo(
-    () => daftarMeja.find((m) => m.id === selectedMejaId) || null,
-    [daftarMeja, selectedMejaId],
-  );
+  const mejaTerpilih = useMemo(() => {
+    if (isAddonMode && reservasiAwal?.meja) {
+      return {
+        ...reservasiAwal.meja,
+        isTersedia: true,
+      };
+    }
+    return daftarMeja.find((m) => m.id === selectedMejaId) || null;
+  }, [isAddonMode, reservasiAwal, daftarMeja, selectedMejaId]);
 
   const itemKeranjang = useMemo(() => Object.values(keranjang), [keranjang]);
 
@@ -296,10 +521,176 @@ export default function HalamanReservasiPublik() {
     });
   };
 
+  const simpanRiwayatLokal = (kodeBooking: string) => {
+    try {
+      localStorage.setItem("elevenicious_last_booking", kodeBooking);
+      const existingRaw = localStorage.getItem("elevenicious_bookings");
+      const existingArr: string[] = existingRaw ? JSON.parse(existingRaw) : [];
+      const updatedArr = [
+        kodeBooking,
+        ...existingArr.filter((k) => k !== kodeBooking),
+      ].slice(0, 10);
+      localStorage.setItem("elevenicious_bookings", JSON.stringify(updatedArr));
+    } catch {
+      // Abaikan jika browser memblokir storage
+    }
+  };
+
+  const bukaPopupMidtrans = useCallback(
+    async ({
+      snapToken,
+      orderId,
+      mode,
+      kodeBooking,
+      reservationId,
+      itemsPayload,
+    }: {
+      snapToken: string;
+      orderId: string;
+      mode: "RESERVASI" | "ADDON";
+      kodeBooking: string;
+      reservationId?: string;
+      itemsPayload?: {
+        menuId: string;
+        jumlah: number;
+        catatanKhusus?: string;
+      }[];
+    }) => {
+      await ensureMidtransSnapLoaded();
+      if (!window.snap || typeof window.snap.pay !== "function") {
+        throw new Error("Midtrans Snap belum tersedia di browser.");
+      }
+
+      window.snap.pay(snapToken, {
+        onSuccess: async (result) => {
+          setVerifyingPayment(true);
+          setSubmitError(null);
+          try {
+            const confirmRes = await fetch("/api/midtrans/confirm", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                orderId: result?.order_id || orderId,
+                mode,
+                kodeBooking,
+                reservationId,
+                items: itemsPayload,
+              }),
+            });
+            const confirmJson = await confirmRes.json();
+            if (!confirmRes.ok || !confirmJson.success) {
+              throw new Error(
+                confirmJson.error ||
+                  "Pembayaran berhasil, namun sinkronisasi database gagal.",
+              );
+            }
+            setPendingQris(null);
+            router.push(`/reservasi/${encodeURIComponent(kodeBooking)}`);
+          } catch (err: unknown) {
+            const msg =
+              err instanceof Error
+                ? err.message
+                : "Gagal memverifikasi pembayaran QRIS.";
+            setSubmitError(msg);
+          } finally {
+            setVerifyingPayment(false);
+          }
+        },
+        onPending: () => {
+          setSubmitError(
+            "Pembayaran QRIS masih berstatus menunggu (pending). Selesaikan scan QRIS atau cek status pada halaman struk.",
+          );
+          if (mode === "RESERVASI") {
+            router.push(`/reservasi/${encodeURIComponent(kodeBooking)}`);
+          }
+        },
+        onError: () => {
+          setSubmitError(
+            "Pembayaran QRIS gagal diproses oleh Midtrans. Silakan coba lagi.",
+          );
+        },
+        onClose: () => {
+          if (mode === "RESERVASI") {
+            setPendingQris({ kodeBooking, snapToken, orderId });
+            setSubmitError(
+              `Popup QRIS ditutup sebelum pembayaran selesai. Kode booking ${kodeBooking} masih menunggu pembayaran.`,
+            );
+          } else {
+            setSubmitError(
+              "Popup pembayaran Add-On ditutup. Menu tambahan belum disimpan.",
+            );
+          }
+        },
+      });
+    },
+    [router],
+  );
+
   const handleBayarDanKonfirmasi = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitError(null);
 
+    // ------------------------------------------------------------------
+    // ALUR 1: MODE TAMBAH MENU (ADD-ON) DENGAN MEJA & JAM TERKUNCI
+    // ------------------------------------------------------------------
+    if (isAddonMode) {
+      if (!reservasiAwal) {
+        setSubmitError("Data reservasi awal tidak ditemukan.");
+        return;
+      }
+      if (itemKeranjang.length === 0 || totalBayar <= 0) {
+        setSubmitError("Pilih minimal 1 item menu tambahan terlebih dahulu.");
+        return;
+      }
+
+      setSubmitting(true);
+      try {
+        const itemsPayload = itemKeranjang.map((item) => ({
+          menuId: item.menu.id,
+          jumlah: item.jumlah,
+          catatanKhusus: item.catatanKhusus.trim() || undefined,
+        }));
+
+        const snapRes = await fetch("/api/midtrans/snap", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "ADDON",
+            reservationId: reservasiAwal.id,
+            kodeBooking: reservasiAwal.kodeBooking,
+            items: itemsPayload,
+          }),
+        });
+        const snapJson = await snapRes.json();
+        if (!snapRes.ok || !snapJson.success || !snapJson.data?.token) {
+          throw new Error(
+            snapJson.error || "Gagal membuat transaksi QRIS Add-On.",
+          );
+        }
+
+        await bukaPopupMidtrans({
+          snapToken: snapJson.data.token,
+          orderId: snapJson.data.orderId,
+          mode: "ADDON",
+          kodeBooking: reservasiAwal.kodeBooking,
+          reservationId: reservasiAwal.id,
+          itemsPayload,
+        });
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : "Terjadi kesalahan saat memproses Add-On QRIS.";
+        setSubmitError(msg);
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    // ------------------------------------------------------------------
+    // ALUR 2: MODE RESERVASI BARU (QRIS MIDTRANS SNAP ATAU KASIR OFFLINE)
+    // ------------------------------------------------------------------
     if (!selectedMejaId) {
       setSubmitError("Silakan pilih meja pada denah ruangan terlebih dahulu.");
       return;
@@ -312,9 +703,29 @@ export default function HalamanReservasiPublik() {
       setSubmitError("Nomor HP / WhatsApp yang valid wajib diisi.");
       return;
     }
+    if (
+      metodeBayar === "QRIS" &&
+      (itemKeranjang.length === 0 || totalBayar <= 0)
+    ) {
+      setSubmitError(
+        'Pembayaran QRIS Midtrans membutuhkan minimal 1 menu pre-order. Pilih menu atau gunakan opsi "Bayar Offline di Kasir (Saat Tiba)".',
+      );
+      return;
+    }
 
     setSubmitting(true);
     try {
+      // Jika sudah ada booking tertunda dari popup QRIS yang ditutup sebelumnya, buka ulang Snap-nya
+      if (metodeBayar === "QRIS" && pendingQris) {
+        await bukaPopupMidtrans({
+          snapToken: pendingQris.snapToken,
+          orderId: pendingQris.orderId,
+          mode: "RESERVASI",
+          kodeBooking: pendingQris.kodeBooking,
+        });
+        return;
+      }
+
       const payload = {
         namaPemesan: namaPemesan.trim(),
         noHp: noHp.trim(),
@@ -339,7 +750,6 @@ export default function HalamanReservasiPublik() {
       });
 
       const json = await res.json();
-
       if (!res.ok || !json.success) {
         throw new Error(
           json.error || "Gagal memproses reservasi. Silakan coba lagi.",
@@ -347,43 +757,135 @@ export default function HalamanReservasiPublik() {
       }
 
       const kodeBooking: string = json.data?.kodeBooking;
+      const reservationId: string = json.data?.id;
       if (!kodeBooking) {
         throw new Error("Kode booking tidak diterima dari server.");
       }
 
-      // Simpan kodeBooking ke localStorage tamu
-      try {
-        localStorage.setItem("elevenicious_last_booking", kodeBooking);
-        const existingRaw = localStorage.getItem("elevenicious_bookings");
-        const existingArr: string[] = existingRaw
-          ? JSON.parse(existingRaw)
-          : [];
-        const updatedArr = [
-          kodeBooking,
-          ...existingArr.filter((k) => k !== kodeBooking),
-        ].slice(0, 10);
-        localStorage.setItem(
-          "elevenicious_bookings",
-          JSON.stringify(updatedArr),
-        );
-      } catch {
-        // Abaikan jika browser memblokir storage
+      simpanRiwayatLokal(kodeBooking);
+
+      if (metodeBayar === "KASIR") {
+        router.push(`/reservasi/${encodeURIComponent(kodeBooking)}`);
+        return;
       }
 
-      // Langsung arahkan ke halaman struk/detail reservasi
-      router.push(`/reservasi/${encodeURIComponent(kodeBooking)}`);
-    } catch (err: any) {
-      setSubmitError(err.message || "Terjadi kesalahan pada server.");
+      // Generate Midtrans Snap Token (QRIS)
+      const snapRes = await fetch("/api/midtrans/snap", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "RESERVASI",
+          kodeBooking,
+          reservationId,
+        }),
+      });
+
+      const snapJson = await snapRes.json();
+      if (!snapRes.ok || !snapJson.success || !snapJson.data?.token) {
+        throw new Error(
+          snapJson.error || "Gagal membuat token pembayaran QRIS Midtrans.",
+        );
+      }
+
+      setPendingQris({
+        kodeBooking,
+        snapToken: snapJson.data.token,
+        orderId: snapJson.data.orderId,
+      });
+
+      await bukaPopupMidtrans({
+        snapToken: snapJson.data.token,
+        orderId: snapJson.data.orderId,
+        mode: "RESERVASI",
+        kodeBooking,
+        reservationId,
+      });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : "Terjadi kesalahan pada server.";
+      setSubmitError(msg);
     } finally {
       setSubmitting(false);
     }
   };
+
+  const handleBatalkanPending = async () => {
+    if (!pendingQris) return;
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      await fetch(
+        `/api/reservasi/${encodeURIComponent(pendingQris.kodeBooking)}/cancel`,
+        { method: "PATCH" },
+      );
+      setPendingQris(null);
+      setSubmitError(null);
+    } catch {
+      setSubmitError("Gagal membatalkan booking sementara.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (isAddonMode && loadingAddonInit) {
+    return (
+      <div
+        className={`${baloo.variable} ${poppins.variable} min-h-screen bg-[#FFFDF7] flex flex-col items-center justify-center p-6`}
+        style={{ fontFamily: "var(--font-poppins), system-ui, sans-serif" }}
+      >
+        <Loader2 className="h-8 w-8 animate-spin text-amber-500 mb-3" />
+        <p className="text-sm font-medium text-neutral-600">
+          Memuat data reservasi awal untuk pesanan Add-On...
+        </p>
+      </div>
+    );
+  }
+
+  if (isAddonMode && (errorAddonInit || !reservasiAwal)) {
+    return (
+      <div
+        className={`${baloo.variable} ${poppins.variable} min-h-screen bg-[#FFFDF7] flex items-center justify-center p-6`}
+        style={{ fontFamily: "var(--font-poppins), system-ui, sans-serif" }}
+      >
+        <div className="max-w-md w-full rounded-2xl border border-neutral-200 bg-white p-6 text-center shadow-xs">
+          <AlertCircle className="h-10 w-10 text-rose-500 mx-auto mb-3" />
+          <h1 className="text-lg font-bold text-neutral-900">
+            Mode Tambah Menu (Add-On) Tidak Tersedia
+          </h1>
+          <p className="mt-1.5 text-sm text-neutral-600">
+            {errorAddonInit || "Reservasi yang dipilih tidak ditemukan."}
+          </p>
+          <div className="mt-5 flex flex-col sm:flex-row justify-center gap-3">
+            <Link
+              href="/reservasi"
+              className="rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-amber-600 transition"
+            >
+              Buat Reservasi Baru
+            </Link>
+            <Link
+              href="/"
+              className="rounded-xl border border-neutral-300 px-4 py-2.5 text-sm font-semibold text-neutral-700 hover:bg-neutral-50 transition"
+            >
+              Ke Beranda
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
       className={`${baloo.variable} ${poppins.variable} min-h-screen bg-[#FFFDF7] text-neutral-900`}
       style={{ fontFamily: "var(--font-poppins), system-ui, sans-serif" }}
     >
+      {/* Midtrans Snap Sandbox Script */}
+      <Script
+        src={MIDTRANS_SNAP_JS_URL}
+        data-client-key={process.env.NEXT_PUBLIC_MIDTRANS_CLIENT_KEY || ""}
+        strategy="afterInteractive"
+      />
+
       {/* Top Bar Navigasi Publik */}
       <header className="sticky top-0 z-40 border-b border-amber-100 bg-[#FFFDF7]/95 backdrop-blur-xs">
         <div className="mx-auto max-w-6xl px-4 sm:px-6 h-16 flex items-center justify-between gap-6">
@@ -436,31 +938,76 @@ export default function HalamanReservasiPublik() {
           </nav>
 
           <Link
-            href="/"
+            href={
+              isAddonMode && reservasiAwal
+                ? `/reservasi/${encodeURIComponent(reservasiAwal.kodeBooking)}`
+                : "/"
+            }
             className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-neutral-700 hover:text-neutral-900 whitespace-nowrap shrink-0"
           >
             <ArrowLeft className="h-4 w-4" />
-            <span>Kembali</span>
+            <span>{isAddonMode ? "Kembali ke Struk" : "Kembali"}</span>
           </Link>
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl px-4 sm:px-6 py-8 sm:py-10">
+      <main className="mx-auto max-w-6xl px-3.5 sm:px-6 pt-6 pb-28 lg:py-10">
+        {/* Banner Info Khusus Mode Add-On */}
+        {isAddonMode && reservasiAwal && (
+          <div className="mb-6 rounded-2xl border border-amber-300 bg-amber-50/90 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xs">
+            <div className="flex items-start gap-3">
+              <div className="h-10 w-10 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0">
+                <Lock className="h-5 w-5" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-md bg-amber-600 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-white">
+                    Mode Tambah Menu (Add-On)
+                  </span>
+                  <span className="font-mono text-xs font-bold text-amber-900">
+                    {reservasiAwal.kodeBooking}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs sm:text-sm text-neutral-800 leading-relaxed">
+                  Pesanan tambahan ini terhubung dengan{" "}
+                  <strong>Meja {reservasiAwal.meja.nomorMeja}</strong> (
+                  {getLabelRuangan(reservasiAwal.meja.ruangan)}) pada{" "}
+                  <strong>{tanggal}</strong> pukul{" "}
+                  <strong className="tabular-nums">
+                    {jam}–{jamSelesai} WIB
+                  </strong>
+                  . Nomor meja, tanggal, dan jam kedatangan terkunci otomatis.
+                </p>
+              </div>
+            </div>
+
+            <Link
+              href={`/reservasi/${encodeURIComponent(reservasiAwal.kodeBooking)}`}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-amber-300 bg-white px-4 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-100/60 transition whitespace-nowrap shrink-0"
+            >
+              <Receipt className="h-3.5 w-3.5" />
+              Lihat Detail Reservasi
+            </Link>
+          </div>
+        )}
+
         {/* Heading Halaman */}
         <div className="mb-8 flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div className="max-w-2xl">
             <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-neutral-900">
-              Pesan Meja &amp; Menu Favorit Anda
+              {isAddonMode
+                ? "Tambah Menu Pesanan (Add-On)"
+                : "Pesan Meja & Menu Favorit Anda"}
             </h1>
             <p className="mt-1.5 text-sm text-neutral-600">
-              Pilih jadwal kedatangan, tentukan posisi meja favorit pada denah
-              interaktif, pre-order menu, dan selesaikan pembayaran dalam satu
-              langkah.
+              {isAddonMode
+                ? "Pilih menu tambahan yang diinginkan lalu selesaikan pembayaran QRIS. Tagihan hanya menghitung item tambahan baru."
+                : "Pilih jadwal kedatangan, tentukan posisi meja favorit pada denah interaktif, pre-order menu, dan bayar praktis via QRIS Midtrans atau di kasir."}
             </p>
           </div>
 
           {/* Akses Cepat Lacak Booking dari LocalStorage */}
-          {riwayatBookingLokal.length > 0 && (
+          {!isAddonMode && riwayatBookingLokal.length > 0 && (
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="text-neutral-500 font-medium inline-flex items-center gap-1">
                 <Receipt className="h-3.5 w-3.5 text-amber-600" />
@@ -487,19 +1034,35 @@ export default function HalamanReservasiPublik() {
           {/* Kolom Kiri (Langkah 1 - 4) */}
           <div className="lg:col-span-8 space-y-6">
             {/* LANGKAH 1: Tanggal, Jam, dan Jumlah Tamu */}
-            <section className="rounded-2xl border border-neutral-200/90 bg-white p-5 sm:p-6 shadow-xs">
-              <div className="flex items-center gap-2.5 mb-4">
-                <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-amber-500 text-xs font-bold text-white tabular-nums">
-                  1
-                </span>
-                <div>
-                  <h2 className="text-base sm:text-lg font-bold text-neutral-900">
-                    Jadwal Kunjungan &amp; Jumlah Tamu
-                  </h2>
-                  <p className="text-xs text-neutral-500">
-                    Restoran buka setiap hari pukul 10:00–22:00 WIB.
-                  </p>
+            <section
+              className={`rounded-2xl border p-4 sm:p-6 shadow-xs ${
+                isAddonMode
+                  ? "border-amber-200 bg-neutral-50/80"
+                  : "border-neutral-200/90 bg-white"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 mb-4">
+                <div className="flex items-center gap-2.5">
+                  <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-amber-500 text-xs font-bold text-white tabular-nums">
+                    1
+                  </span>
+                  <div>
+                    <h2 className="text-base sm:text-lg font-bold text-neutral-900">
+                      Jadwal Kunjungan &amp; Jumlah Tamu
+                    </h2>
+                    <p className="text-xs text-neutral-500">
+                      {isAddonMode
+                        ? "Jadwal dikunci mengikuti reservasi awal Anda."
+                        : "Restoran buka setiap hari pukul 10:00–22:00 WIB."}
+                    </p>
+                  </div>
                 </div>
+                {isAddonMode && (
+                  <span className="inline-flex items-center gap-1 rounded-lg bg-neutral-200/80 px-2.5 py-1 text-[11px] font-semibold text-neutral-700 shrink-0">
+                    <Lock className="h-3 w-3" />
+                    Terkunci
+                  </span>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -516,10 +1079,18 @@ export default function HalamanReservasiPublik() {
                       id="tanggal"
                       type="date"
                       required
-                      min={minTanggal || undefined}
+                      disabled={isAddonMode}
+                      readOnly={isAddonMode}
+                      min={!isAddonMode ? minTanggal || undefined : undefined}
                       value={tanggal}
-                      onChange={(e) => setTanggal(e.target.value)}
-                      className="w-full rounded-xl border border-neutral-300 bg-white pl-9 pr-3 py-2.5 text-sm font-medium text-neutral-900 focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                      onChange={(e) => {
+                        if (!isAddonMode) setTanggal(e.target.value);
+                      }}
+                      className={`w-full rounded-xl border pl-9 pr-3 py-2.5 text-sm font-medium focus:outline-none ${
+                        isAddonMode
+                          ? "border-neutral-200 bg-neutral-100 text-neutral-600 cursor-not-allowed"
+                          : "border-neutral-300 bg-white text-neutral-900 focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20"
+                      }`}
                     />
                   </div>
                 </div>
@@ -535,10 +1106,18 @@ export default function HalamanReservasiPublik() {
                     <Clock className="h-4 w-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <select
                       id="jam"
+                      disabled={isAddonMode}
                       value={jam}
                       onChange={(e) => handleUbahJamDatang(e.target.value)}
-                      className="w-full rounded-xl border border-neutral-300 bg-white pl-9 pr-3 py-2.5 text-sm font-medium text-neutral-900 tabular-nums focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                      className={`w-full rounded-xl border pl-9 pr-3 py-2.5 text-sm font-medium tabular-nums focus:outline-none ${
+                        isAddonMode
+                          ? "border-neutral-200 bg-neutral-100 text-neutral-600 cursor-not-allowed"
+                          : "border-neutral-300 bg-white text-neutral-900 focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20"
+                      }`}
                     >
+                      {!SLOT_JAM_DATANG.includes(jam) && (
+                        <option value={jam}>{jam} WIB</option>
+                      )}
                       {SLOT_JAM_DATANG.map((slot) => (
                         <option key={slot} value={slot}>
                           {slot} WIB
@@ -559,9 +1138,16 @@ export default function HalamanReservasiPublik() {
                     <Clock className="h-4 w-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <select
                       id="jamSelesai"
+                      disabled={isAddonMode}
                       value={jamSelesai}
-                      onChange={(e) => setJamSelesai(e.target.value)}
-                      className="w-full rounded-xl border border-neutral-300 bg-white pl-9 pr-3 py-2.5 text-sm font-medium text-neutral-900 tabular-nums focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                      onChange={(e) => {
+                        if (!isAddonMode) setJamSelesai(e.target.value);
+                      }}
+                      className={`w-full rounded-xl border pl-9 pr-3 py-2.5 text-sm font-medium tabular-nums focus:outline-none ${
+                        isAddonMode
+                          ? "border-neutral-200 bg-neutral-100 text-neutral-600 cursor-not-allowed"
+                          : "border-neutral-300 bg-white text-neutral-900 focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20"
+                      }`}
                     >
                       {opsiJamSelesai.map((slot) => (
                         <option key={slot} value={slot}>
@@ -587,11 +1173,21 @@ export default function HalamanReservasiPublik() {
                       min={1}
                       max={12}
                       required
+                      disabled={isAddonMode}
+                      readOnly={isAddonMode}
                       value={jumlahTamu}
-                      onChange={(e) =>
-                        setJumlahTamu(Math.max(1, Number(e.target.value) || 1))
-                      }
-                      className="w-full rounded-xl border border-neutral-300 bg-white pl-9 pr-3 py-2.5 text-sm font-medium text-neutral-900 tabular-nums focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                      onChange={(e) => {
+                        if (!isAddonMode) {
+                          setJumlahTamu(
+                            Math.max(1, Number(e.target.value) || 1),
+                          );
+                        }
+                      }}
+                      className={`w-full rounded-xl border pl-9 pr-3 py-2.5 text-sm font-medium tabular-nums focus:outline-none ${
+                        isAddonMode
+                          ? "border-neutral-200 bg-neutral-100 text-neutral-600 cursor-not-allowed"
+                          : "border-neutral-300 bg-white text-neutral-900 focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20"
+                      }`}
                     />
                   </div>
                 </div>
@@ -599,7 +1195,13 @@ export default function HalamanReservasiPublik() {
             </section>
 
             {/* LANGKAH 2: Denah Grafis Ruangan & Pemilihan Meja */}
-            <section className="rounded-2xl border border-neutral-200/90 bg-white p-5 sm:p-6 shadow-xs">
+            <section
+              className={`rounded-2xl border p-4 sm:p-6 shadow-xs ${
+                isAddonMode
+                  ? "border-amber-200 bg-neutral-50/80"
+                  : "border-neutral-200/90 bg-white"
+              }`}
+            >
               <div className="flex items-center justify-between gap-2 mb-4">
                 <div className="flex items-center gap-2.5">
                   <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-amber-500 text-xs font-bold text-white tabular-nums">
@@ -607,17 +1209,54 @@ export default function HalamanReservasiPublik() {
                   </span>
                   <div>
                     <h2 className="text-base sm:text-lg font-bold text-neutral-900">
-                      Pilih Ruangan &amp; Denah Meja
+                      {isAddonMode
+                        ? "Meja Reservasi Anda (Terkunci)"
+                        : "Pilih Ruangan & Denah Meja"}
                     </h2>
                     <p className="text-xs text-neutral-500">
-                      Pilih zona Non-Smoking atau Smoking, lalu klik meja yang
-                      masih tersedia.
+                      {isAddonMode
+                        ? "Menu tambahan akan disajikan langsung ke meja reservasi awal."
+                        : "Pilih zona Non-Smoking atau Smoking, lalu klik meja yang masih tersedia."}
                     </p>
                   </div>
                 </div>
+                {isAddonMode && (
+                  <span className="inline-flex items-center gap-1 rounded-lg bg-neutral-200/80 px-2.5 py-1 text-[11px] font-semibold text-neutral-700 shrink-0">
+                    <Lock className="h-3 w-3" />
+                    Terkunci
+                  </span>
+                )}
               </div>
 
-              {errorMeja ? (
+              {isAddonMode && reservasiAwal ? (
+                <div className="rounded-xl border border-amber-300 bg-amber-50/80 px-4 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start sm:items-center gap-3">
+                    <div className="h-10 w-10 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0">
+                      <Lock className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-bold text-neutral-900">
+                        Meja {reservasiAwal.meja.nomorMeja} ·{" "}
+                        {getLabelRuangan(reservasiAwal.meja.ruangan)}
+                      </p>
+                      <p className="text-xs text-neutral-700 flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
+                        <span className="inline-flex items-center gap-1">
+                          <Eye className="h-3.5 w-3.5 text-amber-600" />
+                          {getKeteranganViewMeja(reservasiAwal.meja)}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="tabular-nums">
+                          Kapasitas {reservasiAwal.meja.kapasitas} kursi
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-amber-800 whitespace-nowrap">
+                    <CheckCircle2 className="h-4 w-4 text-amber-600" />
+                    Sesuai Booking Awal
+                  </span>
+                </div>
+              ) : errorMeja ? (
                 <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700 flex items-center gap-2">
                   <AlertCircle className="h-4 w-4 shrink-0" />
                   <span>{errorMeja}</span>
@@ -634,7 +1273,7 @@ export default function HalamanReservasiPublik() {
             </section>
 
             {/* LANGKAH 3: Pilih Menu Makanan & Minuman */}
-            <section className="rounded-2xl border border-neutral-200/90 bg-white p-5 sm:p-6 shadow-xs">
+            <section className="rounded-2xl border border-neutral-200/90 bg-white p-4 sm:p-6 shadow-xs">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
                 <div className="flex items-center gap-2.5">
                   <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-amber-500 text-xs font-bold text-white tabular-nums">
@@ -642,10 +1281,14 @@ export default function HalamanReservasiPublik() {
                   </span>
                   <div>
                     <h2 className="text-base sm:text-lg font-bold text-neutral-900">
-                      Pre-Order Menu Makanan &amp; Minuman
+                      {isAddonMode
+                        ? "Pilih Menu Tambahan (Add-On)"
+                        : "Pre-Order Menu Makanan & Minuman"}
                     </h2>
                     <p className="text-xs text-neutral-500">
-                      Hidangan disiapkan hangat saat Anda tiba di restoran.
+                      {isAddonMode
+                        ? "Pilih hanya hidangan baru yang ingin ditambahkan ke meja Anda."
+                        : "Hidangan disiapkan hangat saat Anda tiba di restoran."}
                     </p>
                   </div>
                 </div>
@@ -712,6 +1355,7 @@ export default function HalamanReservasiPublik() {
                             {showFallbackImg ? (
                               <UtensilsCrossed className="h-6 w-6 text-amber-500" />
                             ) : (
+                              // eslint-disable-next-line @next/next/no-img-element
                               <img
                                 src={menu.fotoUrl!}
                                 alt={menu.namaMenu}
@@ -760,7 +1404,7 @@ export default function HalamanReservasiPublik() {
                             <button
                               type="button"
                               onClick={() => ubahQtyMenu(menu, 1)}
-                              className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-600 transition"
+                              className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-600 transition cursor-pointer"
                             >
                               <Plus className="h-3.5 w-3.5" />
                               Tambah
@@ -770,7 +1414,7 @@ export default function HalamanReservasiPublik() {
                               <button
                                 type="button"
                                 onClick={() => ubahQtyMenu(menu, -1)}
-                                className="h-7 w-7 rounded-lg border border-neutral-300 bg-white flex items-center justify-center text-neutral-700 hover:bg-neutral-100"
+                                className="h-7 w-7 rounded-lg border border-neutral-300 bg-white flex items-center justify-center text-neutral-700 hover:bg-neutral-100 cursor-pointer"
                                 aria-label="Kurangi jumlah"
                               >
                                 <Minus className="h-3.5 w-3.5" />
@@ -781,7 +1425,7 @@ export default function HalamanReservasiPublik() {
                               <button
                                 type="button"
                                 onClick={() => ubahQtyMenu(menu, 1)}
-                                className="h-7 w-7 rounded-lg bg-amber-500 text-white flex items-center justify-center hover:bg-amber-600"
+                                className="h-7 w-7 rounded-lg bg-amber-500 text-white flex items-center justify-center hover:bg-amber-600 cursor-pointer"
                                 aria-label="Tambah jumlah"
                               >
                                 <Plus className="h-3.5 w-3.5" />
@@ -808,21 +1452,36 @@ export default function HalamanReservasiPublik() {
               )}
             </section>
 
-            {/* LANGKAH 4: Data Diri Pemesan (Guest Checkout) */}
-            <section className="rounded-2xl border border-neutral-200/90 bg-white p-5 sm:p-6 shadow-xs">
-              <div className="flex items-center gap-2.5 mb-4">
-                <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-amber-500 text-xs font-bold text-white tabular-nums">
-                  4
-                </span>
-                <div>
-                  <h2 className="text-base sm:text-lg font-bold text-neutral-900">
-                    Data Diri Pemesan
-                  </h2>
-                  <p className="text-xs text-neutral-500">
-                    Digunakan untuk identifikasi kedatangan dan kode booking
-                    Anda.
-                  </p>
+            {/* LANGKAH 4: Data Diri Pemesan */}
+            <section
+              className={`rounded-2xl border p-4 sm:p-6 shadow-xs ${
+                isAddonMode
+                  ? "border-amber-200 bg-neutral-50/80"
+                  : "border-neutral-200/90 bg-white"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 mb-4">
+                <div className="flex items-center gap-2.5">
+                  <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-amber-500 text-xs font-bold text-white tabular-nums">
+                    4
+                  </span>
+                  <div>
+                    <h2 className="text-base sm:text-lg font-bold text-neutral-900">
+                      Data Diri Pemesan
+                    </h2>
+                    <p className="text-xs text-neutral-500">
+                      {isAddonMode
+                        ? "Data pemesan otomatis mengikuti reservasi awal."
+                        : "Digunakan untuk identifikasi kedatangan dan kode booking Anda."}
+                    </p>
+                  </div>
                 </div>
+                {isAddonMode && (
+                  <span className="inline-flex items-center gap-1 rounded-lg bg-neutral-200/80 px-2.5 py-1 text-[11px] font-semibold text-neutral-700 shrink-0">
+                    <Lock className="h-3 w-3" />
+                    Terkunci
+                  </span>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -832,7 +1491,7 @@ export default function HalamanReservasiPublik() {
                     className="block text-xs font-semibold text-neutral-700 mb-1.5"
                   >
                     Nama Lengkap Pemesan{" "}
-                    <span className="text-rose-500">*</span>
+                    {!isAddonMode && <span className="text-rose-500">*</span>}
                   </label>
                   <div className="relative">
                     <User className="h-4 w-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -840,10 +1499,16 @@ export default function HalamanReservasiPublik() {
                       id="namaPemesan"
                       type="text"
                       required
+                      disabled={isAddonMode}
+                      readOnly={isAddonMode}
                       placeholder="Contoh: Budi Santoso"
                       value={namaPemesan}
                       onChange={(e) => setNamaPemesan(e.target.value)}
-                      className="w-full rounded-xl border border-neutral-300 bg-white pl-9 pr-3 py-2.5 text-sm text-neutral-900 placeholder:text-neutral-400 focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                      className={`w-full rounded-xl border pl-9 pr-3 py-2.5 text-sm placeholder:text-neutral-400 focus:outline-none ${
+                        isAddonMode
+                          ? "border-neutral-200 bg-neutral-100 text-neutral-600 cursor-not-allowed"
+                          : "border-neutral-300 bg-white text-neutral-900 focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20"
+                      }`}
                     />
                   </div>
                 </div>
@@ -853,7 +1518,8 @@ export default function HalamanReservasiPublik() {
                     htmlFor="noHp"
                     className="block text-xs font-semibold text-neutral-700 mb-1.5"
                   >
-                    Nomor HP / WhatsApp <span className="text-rose-500">*</span>
+                    Nomor HP / WhatsApp{" "}
+                    {!isAddonMode && <span className="text-rose-500">*</span>}
                   </label>
                   <div className="relative">
                     <Phone className="h-4 w-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -861,50 +1527,73 @@ export default function HalamanReservasiPublik() {
                       id="noHp"
                       type="tel"
                       required
+                      disabled={isAddonMode}
+                      readOnly={isAddonMode}
                       placeholder="Contoh: 081234567890"
                       value={noHp}
                       onChange={(e) => setNoHp(e.target.value)}
-                      className="w-full rounded-xl border border-neutral-300 bg-white pl-9 pr-3 py-2.5 text-sm text-neutral-900 placeholder:text-neutral-400 tabular-nums focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                      className={`w-full rounded-xl border pl-9 pr-3 py-2.5 text-sm tabular-nums placeholder:text-neutral-400 focus:outline-none ${
+                        isAddonMode
+                          ? "border-neutral-200 bg-neutral-100 text-neutral-600 cursor-not-allowed"
+                          : "border-neutral-300 bg-white text-neutral-900 focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20"
+                      }`}
                     />
                   </div>
                 </div>
               </div>
 
-              <div className="mt-4">
-                <label
-                  htmlFor="catatanReservasi"
-                  className="block text-xs font-semibold text-neutral-700 mb-1.5"
-                >
-                  Catatan Tambahan (Opsional)
-                </label>
-                <textarea
-                  id="catatanReservasi"
-                  rows={2}
-                  placeholder="Misal: Minta kursi bayi, perayaan ulang tahun, atau alergi makanan tertentu"
-                  value={catatanReservasi}
-                  onChange={(e) => setCatatanReservasi(e.target.value)}
-                  className="w-full rounded-xl border border-neutral-300 bg-white px-3.5 py-2.5 text-sm text-neutral-900 placeholder:text-neutral-400 focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-500/20"
-                />
-              </div>
+              {!isAddonMode && (
+                <div className="mt-4">
+                  <label
+                    htmlFor="catatanReservasi"
+                    className="block text-xs font-semibold text-neutral-700 mb-1.5"
+                  >
+                    Catatan Tambahan (Opsional)
+                  </label>
+                  <textarea
+                    id="catatanReservasi"
+                    rows={2}
+                    placeholder="Misal: Minta kursi bayi, perayaan ulang tahun, atau alergi makanan tertentu"
+                    value={catatanReservasi}
+                    onChange={(e) => setCatatanReservasi(e.target.value)}
+                    className="w-full rounded-xl border border-neutral-300 bg-white px-3.5 py-2.5 text-sm text-neutral-900 placeholder:text-neutral-400 focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                  />
+                </div>
+              )}
             </section>
           </div>
 
-          {/* Kolom Kanan: Ringkasan & Konfirmasi Pembayaran */}
-          <aside className="lg:col-span-4 lg:sticky lg:top-24">
-            <div className="rounded-2xl border border-neutral-200 bg-white p-5 sm:p-6 shadow-sm space-y-5">
+          {/* Kolom Kanan: Ringkasan & Pembayaran Midtrans QRIS / Kasir */}
+          <aside
+            id="bagian-pembayaran"
+            className="lg:col-span-4 lg:sticky lg:top-24 scroll-mt-20"
+          >
+            <div className="rounded-2xl border border-neutral-200 bg-white p-4 sm:p-6 shadow-sm space-y-5">
               <div>
                 <h2 className="text-lg font-extrabold text-neutral-900">
-                  Ringkasan &amp; Pembayaran
+                  {isAddonMode
+                    ? "Ringkasan Add-On Menu"
+                    : "Ringkasan & Pembayaran"}
                 </h2>
                 <p className="text-xs text-neutral-500 mt-0.5">
-                  {metodeBayar === "KASIR"
-                    ? "Booking dikunci sekarang, pelunasan tagihan dilakukan di kasir restoran."
-                    : "Konfirmasi pembayaran sekali jalan langsung berstatus LUNAS."}
+                  {isAddonMode
+                    ? "Total hanya menghitung item tambahan yang baru dipilih."
+                    : metodeBayar === "KASIR"
+                      ? "Booking dikunci sekarang, pelunasan tagihan dilakukan di kasir restoran."
+                      : "Bayar via QRIS Midtrans (Sandbox) untuk konfirmasi LUNAS otomatis."}
                 </p>
               </div>
 
               {/* Detail Jadwal & Meja Terpilih */}
               <div className="space-y-2.5 text-sm border-y border-neutral-100 py-4">
+                {isAddonMode && reservasiAwal && (
+                  <div className="flex justify-between gap-2">
+                    <span className="text-neutral-500">Kode Booking</span>
+                    <span className="font-mono font-bold text-amber-700">
+                      {reservasiAwal.kodeBooking}
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between gap-2">
                   <span className="text-neutral-500">Jadwal</span>
                   <span className="font-semibold text-neutral-900 text-right tabular-nums">
@@ -940,15 +1629,47 @@ export default function HalamanReservasiPublik() {
                 </div>
               </div>
 
-              {/* Daftar Item Menu */}
+              {/* Info Menu Awal (Hanya di Mode Add-On) */}
+              {isAddonMode &&
+                reservasiAwal &&
+                reservasiAwal.detailMenu.length > 0 && (
+                  <div className="rounded-xl bg-neutral-50 border border-neutral-200/80 p-3 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-neutral-600">
+                      <span>Menu Awal (Sudah Terpesan)</span>
+                      <span className="text-emerald-700">LUNAS</span>
+                    </div>
+                    <ul className="space-y-1 max-h-24 overflow-y-auto text-[11px] text-neutral-500">
+                      {reservasiAwal.detailMenu.map((d) => (
+                        <li
+                          key={d.id}
+                          className="flex items-center justify-between gap-2"
+                        >
+                          <span className="truncate">
+                            {d.jumlah}× {d.menu?.namaMenu}
+                          </span>
+                          <span className="tabular-nums shrink-0">
+                            {rupiah.format(Number(d.subtotal))}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+              {/* Daftar Item Menu (Pre-order atau Add-on Baru) */}
               <div>
                 <div className="flex items-center justify-between text-xs font-semibold text-neutral-600 mb-2">
-                  <span>Pesanan Menu ({totalQtyMenu} item)</span>
+                  <span>
+                    {isAddonMode
+                      ? `Menu Tambahan Baru (${totalQtyMenu} item)`
+                      : `Pesanan Menu (${totalQtyMenu} item)`}
+                  </span>
                 </div>
                 {itemKeranjang.length === 0 ? (
                   <p className="text-xs text-neutral-400 py-2">
-                    Belum ada menu dipilih (Anda juga bisa pesan nanti via
-                    Add-On).
+                    {isAddonMode
+                      ? "Belum ada menu tambahan dipilih. Silakan pilih dari katalog di samping."
+                      : "Belum ada menu dipilih."}
                   </p>
                 ) : (
                   <ul className="space-y-2 max-h-44 overflow-y-auto pr-1">
@@ -976,136 +1697,224 @@ export default function HalamanReservasiPublik() {
                 )}
               </div>
 
-              {/* Pilihan Metode Pembayaran (Online Lunas vs Bayar di Kasir) */}
-              <div className="border-t border-neutral-100 pt-4 space-y-2.5">
-                <p className="text-xs font-semibold text-neutral-700">
+              {/* Pilihan Metode Pembayaran */}
+              <div className="border-t border-neutral-100 pt-4 space-y-3">
+                <p className="text-xs sm:text-sm font-bold text-neutral-800">
                   Metode Pembayaran
                 </p>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setMetodeBayar("QRIS")}
-                    className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition cursor-pointer ${
-                      metodeBayar === "QRIS"
-                        ? "border-amber-500 bg-amber-50 text-amber-800"
-                        : "border-neutral-200 bg-white text-neutral-600 hover:bg-neutral-50"
-                    }`}
-                  >
-                    <QrCode className="h-4 w-4" />
-                    QRIS Instan
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setMetodeBayar("TRANSFER_VA")}
-                    className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition cursor-pointer ${
-                      metodeBayar === "TRANSFER_VA"
-                        ? "border-amber-500 bg-amber-50 text-amber-800"
-                        : "border-neutral-200 bg-white text-neutral-600 hover:bg-neutral-50"
-                    }`}
-                  >
-                    <Building2 className="h-4 w-4" />
-                    Transfer VA
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setMetodeBayar("KASIR")}
-                    className={`col-span-2 flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-semibold transition cursor-pointer ${
-                      metodeBayar === "KASIR"
-                        ? "border-amber-500 bg-amber-50 text-amber-800"
-                        : "border-neutral-200 bg-white text-neutral-600 hover:bg-neutral-50"
-                    }`}
-                  >
-                    <Banknote className="h-4 w-4" />
-                    Bayar Offline di Kasir (Saat Tiba)
-                  </button>
-                </div>
 
-                {/* Info Metode Pembayaran */}
-                <div className="rounded-xl bg-neutral-50 border border-neutral-200/80 p-3 text-xs text-neutral-600">
-                  {metodeBayar === "QRIS" ? (
-                    <div className="flex items-center gap-3">
-                      <div className="h-12 w-12 rounded-lg bg-white border border-neutral-200 flex items-center justify-center shrink-0">
-                        <QrCode className="h-8 w-8 text-neutral-800" />
+                {isAddonMode ? (
+                  <div className="rounded-2xl border-2 border-amber-500 bg-amber-50/90 p-3.5 sm:p-4 flex items-center gap-3 text-xs sm:text-sm font-bold text-amber-900">
+                    <div className="h-11 w-11 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0">
+                      <QrCode className="h-6 w-6" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="leading-snug">
+                        QRIS Midtrans Snap (Sandbox)
+                      </p>
+                      <p className="text-[11px] font-medium text-amber-700 mt-0.5">
+                        Pembayaran instan khusus pesanan tambahan
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setMetodeBayar("QRIS")}
+                      className={`w-full flex items-center gap-3 rounded-2xl border-2 px-3.5 py-3 sm:px-4 sm:py-3.5 text-left transition cursor-pointer ${
+                        metodeBayar === "QRIS"
+                          ? "border-amber-500 bg-amber-50/90 text-amber-950 shadow-xs"
+                          : "border-neutral-200 bg-white text-neutral-700 hover:border-neutral-300 hover:bg-neutral-50"
+                      }`}
+                    >
+                      <div
+                        className={`h-11 w-11 rounded-xl flex items-center justify-center shrink-0 ${
+                          metodeBayar === "QRIS"
+                            ? "bg-amber-500 text-white"
+                            : "bg-neutral-100 text-neutral-600"
+                        }`}
+                      >
+                        <QrCode className="h-6 w-6" />
                       </div>
-                      <div>
-                        <p className="font-semibold text-neutral-800">
-                          QRIS Elevenicious Pay
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-bold">
+                            Bayar Online via QRIS
+                          </span>
+                          <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-700 shrink-0">
+                            Otomatis Lunas
+                          </span>
+                        </div>
+                        <p className="text-xs text-neutral-500 mt-0.5">
+                          GoPay, ShopeePay, OVO, DANA, &amp; Mobile Banking
                         </p>
-                        <p className="text-[11px] text-neutral-500">
-                          Mendukung GoPay, OVO, DANA, ShopeePay &amp; Mobile
-                          Banking.
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setMetodeBayar("KASIR")}
+                      className={`w-full flex items-center gap-3 rounded-2xl border-2 px-3.5 py-3 sm:px-4 sm:py-3.5 text-left transition cursor-pointer ${
+                        metodeBayar === "KASIR"
+                          ? "border-amber-500 bg-amber-50/90 text-amber-950 shadow-xs"
+                          : "border-neutral-200 bg-white text-neutral-700 hover:border-neutral-300 hover:bg-neutral-50"
+                      }`}
+                    >
+                      <div
+                        className={`h-11 w-11 rounded-xl flex items-center justify-center shrink-0 ${
+                          metodeBayar === "KASIR"
+                            ? "bg-amber-500 text-white"
+                            : "bg-neutral-100 text-neutral-600"
+                        }`}
+                      >
+                        <Banknote className="h-6 w-6" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <span className="text-sm font-bold block">
+                          Bayar Offline di Kasir
+                        </span>
+                        <p className="text-xs text-neutral-500 mt-0.5">
+                          Bayar Tunai atau QRIS saat tiba di restoran
+                        </p>
+                      </div>
+                    </button>
+                  </div>
+                )}
+
+                {/* Panel Visual Metode Pembayaran (Responsif HP & Desktop) */}
+                {metodeBayar === "QRIS" || isAddonMode ? (
+                  <div className="rounded-2xl border border-amber-200 bg-gradient-to-br from-amber-50/90 via-white to-amber-50/60 p-4 sm:p-5">
+                    <div className="flex flex-col sm:flex-row items-center sm:items-start gap-4 text-center sm:text-left">
+                      <div className="relative h-24 w-24 sm:h-20 sm:w-20 rounded-2xl bg-white border-2 border-amber-300 shadow-xs flex flex-col items-center justify-center shrink-0">
+                        <QrCode className="h-14 w-14 sm:h-11 sm:w-11 text-neutral-900" />
+                        <span className="text-[10px] font-extrabold tracking-widest text-amber-700 uppercase mt-0.5">
+                          QRIS · GPN
+                        </span>
+                      </div>
+                      <div className="space-y-1.5 min-w-0 flex-1">
+                        <div className="inline-flex items-center gap-1.5 rounded-md bg-neutral-900 px-2.5 py-0.5 text-[10px] font-bold tracking-wide text-white">
+                          MIDTRANS SNAP · SANDBOX
+                        </div>
+                        <p className="text-sm sm:text-base font-bold text-neutral-900">
+                          Scan QRIS Instan dari HP Anda
+                        </p>
+                        <p className="text-xs text-neutral-600 leading-relaxed">
+                          Popup kode QRIS akan muncul penuh dan siap di-scan
+                          lewat GoPay, ShopeePay, OVO, DANA, atau Mobile Banking
+                          setelah tombol bayar ditekan.
                         </p>
                       </div>
                     </div>
-                  ) : metodeBayar === "TRANSFER_VA" ? (
-                    <div>
-                      <p className="font-semibold text-neutral-800">
-                        Virtual Account Otomatis
-                      </p>
-                      <p className="font-mono text-neutral-700 mt-0.5 tabular-nums">
-                        BCA / Mandiri VA · 88011 0812 3456
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="flex items-start gap-2.5">
-                      <Banknote className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                  </div>
+                ) : (
+                  <div className="rounded-2xl bg-neutral-50 border border-neutral-200/80 p-3.5 sm:p-4 text-xs text-neutral-600">
+                    <div className="flex items-start gap-3">
+                      <Banknote className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
                       <div>
-                        <p className="font-semibold text-neutral-800">
+                        <p className="text-sm font-bold text-neutral-800">
                           Bayar di Kasir Restoran
                         </p>
-                        <p className="text-[11px] text-neutral-500 mt-0.5">
-                          Tagihan masuk ke Mesin Kasir POS (status BELUM BAYAR)
-                          untuk dilunasi Tunai / QRIS / Kartu saat Anda datang.
+                        <p className="text-xs text-neutral-500 mt-0.5 leading-relaxed">
+                          Tagihan masuk ke Mesin Kasir POS (status{" "}
+                          <strong>BELUM BAYAR</strong>) untuk dilunasi Tunai
+                          atau QRIS saat Anda datang.
                         </p>
                       </div>
                     </div>
-                  )}
-                </div>
+                  </div>
+                )}
               </div>
 
               {/* Total Bayar */}
-              <div className="border-t border-neutral-200 pt-4 flex items-center justify-between">
-                <span className="text-sm font-semibold text-neutral-700">
-                  Total Pembayaran
+              <div className="rounded-2xl bg-neutral-900 px-4 py-3.5 sm:px-5 sm:py-4 text-white flex items-center justify-between gap-3">
+                <span className="text-xs sm:text-sm font-semibold text-neutral-300">
+                  {isAddonMode ? "Total Tagihan Add-On" : "Total Pembayaran"}
                 </span>
-                <span className="text-xl font-extrabold text-neutral-900 tabular-nums">
+                <span className="text-xl sm:text-2xl font-extrabold text-amber-400 tabular-nums">
                   {rupiah.format(totalBayar)}
                 </span>
               </div>
 
-              {/* Pesan Error Validasi / Anti-Double Booking */}
+              {/* Pesan Error / Pending Midtrans */}
               {submitError && (
-                <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700 flex items-start gap-2">
-                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
-                  <span>{submitError}</span>
+                <div className="rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-xs text-rose-700 space-y-2">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>{submitError}</span>
+                  </div>
+                  {pendingQris && !isAddonMode && (
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleBatalkanPending}
+                        className="rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                      >
+                        Batalkan &amp; Ubah Pesanan
+                      </button>
+                      <Link
+                        href={`/reservasi/${encodeURIComponent(pendingQris.kodeBooking)}`}
+                        className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-neutral-800"
+                      >
+                        Lihat Struk Booking
+                      </Link>
+                    </div>
+                  )}
                 </div>
               )}
 
               {/* Tombol Utama Checkout */}
               <button
                 type="submit"
-                disabled={submitting || loadingMeja}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-amber-500 px-5 py-3.5 text-sm font-bold text-white shadow-md shadow-amber-500/20 hover:bg-amber-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-2 disabled:opacity-50 transition cursor-pointer"
+                disabled={submitting || verifyingPayment || loadingMeja}
+                className="w-full min-h-[52px] inline-flex items-center justify-center gap-2.5 rounded-2xl bg-amber-500 px-5 py-4 text-sm sm:text-base font-bold text-white shadow-md shadow-amber-500/25 hover:bg-amber-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-2 disabled:opacity-50 transition cursor-pointer"
               >
-                {submitting ? (
+                {verifyingPayment ? (
                   <>
-                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <Loader2 className="h-5 w-5 animate-spin" />
+                    Memverifikasi Pembayaran QRIS...
+                  </>
+                ) : submitting ? (
+                  <>
+                    <Loader2 className="h-5 w-5 animate-spin" />
                     {metodeBayar === "KASIR"
                       ? "Mengunci Meja..."
-                      : "Memproses Pembayaran..."}
+                      : "Menyiapkan QRIS Midtrans..."}
+                  </>
+                ) : isAddonMode ? (
+                  <>
+                    <QrCode className="h-5 w-5" />
+                    Bayar Add-On via QRIS ({rupiah.format(totalBayar)})
+                  </>
+                ) : metodeBayar === "KASIR" ? (
+                  <>
+                    <CheckCircle2 className="h-5 w-5" />
+                    Konfirmasi &amp; Bayar di Kasir
+                  </>
+                ) : pendingQris ? (
+                  <>
+                    <QrCode className="h-5 w-5" />
+                    Lanjutkan Pembayaran QRIS
                   </>
                 ) : (
                   <>
-                    <CheckCircle2 className="h-4 w-4" />
-                    {metodeBayar === "KASIR"
-                      ? "Konfirmasi & Bayar di Kasir"
-                      : "Bayar & Konfirmasi Reservasi"}
+                    <QrCode className="h-5 w-5" />
+                    Bayar via QRIS ({rupiah.format(totalBayar)})
                   </>
                 )}
               </button>
 
               <p className="text-[11px] text-center text-neutral-500 leading-relaxed">
-                {metodeBayar === "KASIR" ? (
+                {isAddonMode ? (
+                  <>
+                    Setelah pembayaran QRIS berhasil, menu tambahan langsung
+                    ditambahkan ke{" "}
+                    <strong className="text-neutral-700">
+                      {reservasiAwal?.kodeBooking}
+                    </strong>{" "}
+                    dan laporan POS.
+                  </>
+                ) : metodeBayar === "KASIR" ? (
                   <>
                     Meja langsung terkunci dengan status{" "}
                     <strong className="text-neutral-700">BELUM BAYAR</strong>{" "}
@@ -1113,9 +1922,9 @@ export default function HalamanReservasiPublik() {
                   </>
                 ) : (
                   <>
-                    Dengan mengklik konfirmasi, status reservasi langsung
-                    menjadi <strong className="text-neutral-700">LUNAS</strong>{" "}
-                    dan meja terkunci eksklusif untuk Anda.
+                    Status reservasi otomatis menjadi{" "}
+                    <strong className="text-neutral-700">LUNAS</strong> setelah
+                    pembayaran QRIS Midtrans selesai.
                   </>
                 )}
               </p>
@@ -1123,6 +1932,62 @@ export default function HalamanReservasiPublik() {
           </aside>
         </form>
       </main>
+
+      {/* Bar Ringkasan Cepat Khusus Layar HP */}
+      {((!isAddonMode && (totalQtyMenu > 0 || Boolean(selectedMejaId))) ||
+        (isAddonMode && totalQtyMenu > 0)) && (
+        <div className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-amber-200 bg-white/95 backdrop-blur-sm px-4 py-3 shadow-[0_-8px_24px_-12px_rgba(0,0,0,0.18)]">
+          <div className="mx-auto max-w-6xl flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-[11px] font-medium text-neutral-500 truncate">
+                {mejaTerpilih ? `Meja ${mejaTerpilih.nomorMeja}` : "Pilih meja"}{" "}
+                · {totalQtyMenu} item
+              </p>
+              <p className="text-base font-extrabold text-neutral-900 tabular-nums leading-tight">
+                {rupiah.format(totalBayar)}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                document
+                  .getElementById("bagian-pembayaran")
+                  ?.scrollIntoView({ behavior: "smooth", block: "start" });
+              }}
+              className="shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-amber-600 active:scale-[0.98] transition cursor-pointer"
+            >
+              {metodeBayar === "KASIR" && !isAddonMode ? (
+                <>
+                  <CheckCircle2 className="h-4 w-4" />
+                  Ke Ringkasan
+                </>
+              ) : (
+                <>
+                  <QrCode className="h-4 w-4" />
+                  Lanjut Bayar QRIS
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      )}
     </div>
+  );
+}
+
+export default function HalamanReservasiPublik() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-screen bg-[#FFFDF7] flex flex-col items-center justify-center p-6">
+          <Loader2 className="h-8 w-8 animate-spin text-amber-500 mb-3" />
+          <p className="text-sm font-medium text-neutral-600">
+            Menyiapkan halaman reservasi Elevenicious...
+          </p>
+        </div>
+      }
+    >
+      <KontenHalamanReservasi />
+    </Suspense>
   );
 }

@@ -2,14 +2,16 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { z } from "zod";
 
-// Skema Validasi Zod untuk Input Menu
 const menuSchema = z.object({
-  namaMenu: z.string().min(2, "Nama menu minimal 2 karakter").max(150),
+  namaMenu: z.string().trim().min(2, "Nama menu minimal 2 karakter").max(150),
   kategoriId: z.string().uuid("ID Kategori harus UUID yang valid"),
   harga: z.coerce.number().positive("Harga harus lebih dari 0"),
   fotoUrl: z
     .string()
-    .url("URL Foto harus berupa link URL valid")
+    .trim()
+    .refine((val) => !val || /^https?:\/\/.+/.test(val), {
+      message: "URL Foto harus berupa link URL valid",
+    })
     .optional()
     .nullable(),
   deskripsi: z.string().optional().nullable(),
@@ -32,11 +34,27 @@ export async function GET(request) {
       orderBy: { createdAt: "desc" },
     });
 
-    return NextResponse.json({ success: true, data: menus });
+    const categories = await prisma.kategoriMenu.findMany({
+      orderBy: { urutan: "asc" },
+      select: { id: true, namaKategori: true },
+    });
+
+    const formatted = menus.map((m) => ({
+      ...m,
+      harga: Number(m.harga),
+    }));
+
+    return NextResponse.json({
+      success: true,
+      data: formatted,
+      categories,
+    });
   } catch (error) {
     console.error("Error GET Menu:", error);
+    const detail =
+      error instanceof Error ? error.message : "Gagal mengambil menu";
     return NextResponse.json(
-      { success: false, message: "Gagal mengambil menu" },
+      { success: false, message: detail },
       { status: 500 },
     );
   }
@@ -49,8 +67,14 @@ export async function POST(request) {
     const validation = menuSchema.safeParse(body);
 
     if (!validation.success) {
+      const pesanPertama =
+        validation.error.issues?.[0]?.message || "Data menu tidak valid";
       return NextResponse.json(
-        { success: false, errors: validation.error.flatten().fieldErrors },
+        {
+          success: false,
+          message: pesanPertama,
+          errors: validation.error.flatten().fieldErrors,
+        },
         { status: 400 },
       );
     }
@@ -77,7 +101,11 @@ export async function POST(request) {
     });
 
     return NextResponse.json(
-      { success: true, message: "Menu berhasil ditambahkan", data: newMenu },
+      {
+        success: true,
+        message: "Menu berhasil ditambahkan",
+        data: { ...newMenu, harga: Number(newMenu.harga) },
+      },
       { status: 201 },
     );
   } catch (error) {
@@ -104,22 +132,33 @@ export async function PUT(request) {
 
     const validation = menuSchema.partial().safeParse(dataToUpdate);
     if (!validation.success) {
+      const pesanPertama =
+        validation.error.issues?.[0]?.message || "Data update menu tidak valid";
       return NextResponse.json(
-        { success: false, errors: validation.error.flatten().fieldErrors },
+        {
+          success: false,
+          message: pesanPertama,
+          errors: validation.error.flatten().fieldErrors,
+        },
         { status: 400 },
       );
     }
 
+    const dataBersih = { ...validation.data };
+    if ("fotoUrl" in dataBersih) {
+      dataBersih.fotoUrl = dataBersih.fotoUrl || null;
+    }
+
     const updatedMenu = await prisma.menu.update({
       where: { id },
-      data: validation.data,
+      data: dataBersih,
       include: { kategori: true },
     });
 
     return NextResponse.json({
       success: true,
       message: "Menu berhasil diupdate",
-      data: updatedMenu,
+      data: { ...updatedMenu, harga: Number(updatedMenu.harga) },
     });
   } catch (error) {
     console.error("Error PUT Menu:", error);

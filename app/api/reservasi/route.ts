@@ -1,7 +1,8 @@
 // app/api/reservasi/route.ts
-// Fitur 2: Guest Checkout & Pembayaran (Instan Lunas / Bayar di Kasir)
+// Fitur 2: Guest Checkout & Pembayaran Sekali Jalan (Direct Lunas)
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { getCurrentUser } from "@/lib/auth";
 import { StatusReservasi } from "@prisma/client";
 
 interface ItemMenuPesanan {
@@ -24,7 +25,6 @@ export async function POST(req: Request) {
       jumlahTamu,
       catatan,
       items = [], // Array<{ menuId: string, jumlah: number, catatanKhusus?: string }>
-      userId = null, // Opsional (jika sedang login, jika tamu null)
       metodePembayaran = "QRIS", // 'QRIS' | 'TRANSFER_VA' | 'KASIR'
     } = body;
 
@@ -165,7 +165,11 @@ export async function POST(req: Request) {
       }
     }
 
-    // 4. Eksekusi Atomic Prisma Transaction untuk Mencegah Double Booking (Race Condition)
+    // 4. Ambil user yang sedang login dari cookie sesi (server-side) agar reservasi muncul di /dashboard
+    const sessionUser = await getCurrentUser().catch(() => null);
+    const resolvedUserId = sessionUser?.userId ?? null;
+
+    // 5. Eksekusi Atomic Prisma Transaction untuk Mencegah Double Booking (Race Condition)
     const hasilReservasi = await prisma.$transaction(
       async (tx) => {
         // A. Validasi Meja
@@ -210,14 +214,14 @@ export async function POST(req: Request) {
           .toUpperCase();
         const kodeBooking = `RSV-${randomCode}`;
 
-        // D. Tentukan status berdasarkan metode pembayaran (Instan Online vs Bayar di Kasir)
-        const isBayarDiKasir =
-          String(metodePembayaran).toUpperCase() === "KASIR";
+        // Tentukan status awal (baik QRIS Midtrans maupun Kasir dimulai BELUM_BAYAR sampai terkonfirmasi)
+        const metodeUpper = String(metodePembayaran).toUpperCase();
+        const isDirectInstant = metodeUpper === "TRANSFER_VA";
 
         const reservasiBaru = await tx.reservasi.create({
           data: {
             kodeBooking: kodeBooking,
-            userId: userId || null, // Mendukung tamu / guest checkout tanpa login
+            userId: resolvedUserId, // Terhubung ke akun jika login, atau null untuk tamu / guest checkout
             namaPemesan: namaPemesan.trim(),
             noHp: noHp.trim(),
             mejaId: mejaId,
@@ -227,10 +231,10 @@ export async function POST(req: Request) {
             jumlahTamu: Number(jumlahTamu),
             catatan: catatan?.trim() || null,
             totalBayar: Math.round(totalBayar),
-            statusReservasi: isBayarDiKasir
-              ? StatusReservasi.MENUNGGU_KONFIRMASI
-              : StatusReservasi.DIKONFIRMASI,
-            statusPembayaran: isBayarDiKasir ? "BELUM_BAYAR" : "LUNAS",
+            statusReservasi: isDirectInstant
+              ? StatusReservasi.DIKONFIRMASI
+              : StatusReservasi.MENUNGGU_KONFIRMASI,
+            statusPembayaran: isDirectInstant ? "LUNAS" : "BELUM_BAYAR",
             detailMenu: {
               create: detailInserts,
             },
@@ -260,13 +264,16 @@ export async function POST(req: Request) {
       },
     );
 
+    const metodeUpperResp = String(metodePembayaran).toUpperCase();
     return NextResponse.json(
       {
         success: true,
         message:
-          String(metodePembayaran).toUpperCase() === "KASIR"
+          metodeUpperResp === "KASIR"
             ? "Reservasi berhasil dibuat! Silakan lakukan pembayaran di kasir restoran saat tiba."
-            : "Reservasi berhasil dibuat dan pembayaran telah terkonfirmasi LUNAS!",
+            : metodeUpperResp === "QRIS"
+              ? "Reservasi dibuat, melanjutkan ke pembayaran QRIS Midtrans..."
+              : "Reservasi berhasil dibuat dan pembayaran telah terkonfirmasi LUNAS!",
         data: hasilReservasi,
       },
       { status: 201 },
@@ -283,12 +290,51 @@ export async function POST(req: Request) {
   }
 }
 
-// Endpoint GET untuk mengambil daftar reservasi (bisa difilter berdasarkan tanggal/userId)
+function isUuidString(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+    value,
+  );
+}
+
+// Endpoint GET untuk mengambil daftar reservasi atau detail 1 reservasi (via ?reservationId=...)
 export async function GET(req: Request) {
   try {
     const { searchParams } = new URL(req.url);
+    const reservationId = searchParams.get("reservationId")?.trim();
     const userId = searchParams.get("userId");
     const tanggal = searchParams.get("tanggal");
+
+    if (reservationId) {
+      const reservasi = await prisma.reservasi.findFirst({
+        where: isUuidString(reservationId)
+          ? { id: reservationId }
+          : { kodeBooking: reservationId },
+        include: {
+          meja: true,
+          detailMenu: {
+            include: {
+              menu: {
+                select: {
+                  id: true,
+                  namaMenu: true,
+                  harga: true,
+                  fotoUrl: true,
+                },
+              },
+            },
+          },
+        },
+      });
+
+      if (!reservasi) {
+        return NextResponse.json(
+          { success: false, error: "Reservasi awal tidak ditemukan." },
+          { status: 404 },
+        );
+      }
+
+      return NextResponse.json({ success: true, data: reservasi });
+    }
 
     const where: any = {};
     if (userId) where.userId = userId;

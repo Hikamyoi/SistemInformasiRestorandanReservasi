@@ -1,13 +1,8 @@
 "use client";
 
-import React, {
-  useState,
-  useEffect,
-  useCallback,
-  useMemo,
-  Suspense,
-} from "react";
+import React, { useState, useEffect, useCallback, Suspense } from "react";
 import Link from "next/link";
+import Script from "next/script";
 import { useParams } from "next/navigation";
 import {
   CheckCircle2,
@@ -18,18 +13,39 @@ import {
   Eye,
   UtensilsCrossed,
   Plus,
-  Minus,
   Copy,
   Check,
   Printer,
   ArrowLeft,
   ShieldAlert,
   Loader2,
-  X,
-  Search,
   AlertCircle,
+  QrCode,
 } from "lucide-react";
 import { getKeteranganViewMeja, getLabelRuangan } from "@/components/DenahMeja";
+
+interface MidtransSnapResult {
+  order_id?: string;
+  transaction_status?: string;
+  status_code?: string;
+  gross_amount?: string;
+}
+
+declare global {
+  interface Window {
+    snap?: {
+      pay: (
+        token: string,
+        options?: {
+          onSuccess?: (result: MidtransSnapResult) => void;
+          onPending?: (result: MidtransSnapResult) => void;
+          onError?: (result: MidtransSnapResult) => void;
+          onClose?: () => void;
+        },
+      ) => void;
+    };
+  }
+}
 
 interface DetailMenuItem {
   id: string;
@@ -68,19 +84,57 @@ interface ReservasiDetail {
   detailMenu: DetailMenuItem[];
 }
 
-interface MenuOption {
-  id: string;
-  namaMenu: string;
-  harga: number;
-  kategori: string;
-  deskripsi?: string | null;
-}
-
 const rupiah = new Intl.NumberFormat("id-ID", {
   style: "currency",
   currency: "IDR",
   maximumFractionDigits: 0,
 });
+
+const MIDTRANS_SNAP_JS_URL = "https://app.sandbox.midtrans.com/snap/snap.js";
+
+async function ensureMidtransSnapLoaded(): Promise<void> {
+  if (typeof window === "undefined") return;
+  if (window.snap && typeof window.snap.pay === "function") return;
+
+  const clientKey = process.env.NEXT_PUBLIC_MIDTRANS_CLIENT_KEY || "";
+
+  await new Promise<void>((resolve, reject) => {
+    const existingScript = document.querySelector<HTMLScriptElement>(
+      `script[src="${MIDTRANS_SNAP_JS_URL}"]`,
+    );
+
+    const waitUntilReady = () => {
+      const started = Date.now();
+      const timer = window.setInterval(() => {
+        if (window.snap && typeof window.snap.pay === "function") {
+          window.clearInterval(timer);
+          resolve();
+        } else if (Date.now() - started > 8000) {
+          window.clearInterval(timer);
+          reject(
+            new Error(
+              "Popup pembayaran Midtrans Snap belum siap. Muat ulang halaman lalu coba kembali.",
+            ),
+          );
+        }
+      }, 100);
+    };
+
+    if (existingScript) {
+      waitUntilReady();
+      return;
+    }
+
+    const script = document.createElement("script");
+    script.src = MIDTRANS_SNAP_JS_URL;
+    script.setAttribute("data-client-key", clientKey);
+    script.async = true;
+    script.onload = () => waitUntilReady();
+    script.onerror = () =>
+      reject(new Error("Gagal memuat script Midtrans Snap Sandbox."));
+    document.body.appendChild(script);
+  });
+}
 
 function formatTanggalID(tglStr: string): string {
   const d = new Date(tglStr);
@@ -104,7 +158,23 @@ function formatJamWIB(jamStr: string): string {
   return String(jamStr).slice(0, 5);
 }
 
-async function safeReadJson(res: Response): Promise<any> {
+function parseCatatanMenu(raw?: string | null): {
+  isAddon: boolean;
+  catatanBersih: string;
+} {
+  if (!raw) return { isAddon: false, catatanBersih: "" };
+  const addonMatch = raw.match(/^\[Add-On(?:\s*·\s*[^\]]+)?\]\s*(.*)$/i);
+  if (addonMatch) {
+    const sisa = (addonMatch[1] || "").trim();
+    return {
+      isAddon: true,
+      catatanBersih: sisa === "Pesanan" ? "" : sisa,
+    };
+  }
+  return { isAddon: false, catatanBersih: raw };
+}
+
+async function safeReadJson(res: Response) {
   const rawText = await res.text();
   if (!rawText || !rawText.trim()) {
     throw new Error(
@@ -124,20 +194,18 @@ function KontenStrukReservasi() {
     typeof params?.kode === "string" ? decodeURIComponent(params.kode) : "";
 
   const [reservasi, setReservasi] = useState<ReservasiDetail | null>(null);
+  const [viewerRole, setViewerRole] = useState<string | null>(null);
+  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [errorLoad, setErrorLoad] = useState<string | null>(null);
   const [copiedKode, setCopiedKode] = useState<boolean>(false);
 
-  // State Modal Tambah Pesanan (Add-On)
-  const [modalAddonBuka, setModalAddonBuka] = useState<boolean>(false);
-  const [daftarMenu, setDaftarMenu] = useState<MenuOption[]>([]);
-  const [loadingMenu, setLoadingMenu] = useState<boolean>(false);
-  const [cariMenu, setCariMenu] = useState<string>("");
-  const [qtyAddon, setQtyAddon] = useState<Record<string, number>>({});
-  const [catatanAddon, setCatatanAddon] = useState<Record<string, string>>({});
-  const [submittingAddon, setSubmittingAddon] = useState<boolean>(false);
-  const [errorAddon, setErrorAddon] = useState<string | null>(null);
-  const [suksesAddon, setSuksesAddon] = useState<string | null>(null);
+  // State pembayaran QRIS ulang jika reservasi masih BELUM_BAYAR
+  const [payingQris, setPayingQris] = useState<boolean>(false);
+  const [paymentMessage, setPaymentMessage] = useState<{
+    type: "error" | "success";
+    text: string;
+  } | null>(null);
 
   const fetchDetailReservasi = useCallback(async () => {
     if (!kode) return;
@@ -148,9 +216,18 @@ function KontenStrukReservasi() {
         throw new Error(json.error || "Reservasi tidak ditemukan.");
       }
       setReservasi(json.data);
+      if (json.viewer && json.viewer.userId) {
+        setIsLoggedIn(true);
+        setViewerRole(json.viewer.role || "PELANGGAN");
+      } else {
+        setIsLoggedIn(false);
+        setViewerRole(null);
+      }
       setErrorLoad(null);
-    } catch (err: any) {
-      setErrorLoad(err.message || "Gagal memuat detail reservasi.");
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : "Gagal memuat detail reservasi.";
+      setErrorLoad(msg);
     } finally {
       setLoading(false);
     }
@@ -170,114 +247,94 @@ function KontenStrukReservasi() {
     }
   }, [reservasi?.kodeBooking]);
 
-  const bukaModalAddon = async () => {
-    setQtyAddon({});
-    setCatatanAddon({});
-    setErrorAddon(null);
-    setSuksesAddon(null);
-    setCariMenu("");
-    setModalAddonBuka(true);
-
-    if (daftarMenu.length === 0) {
-      setLoadingMenu(true);
-      try {
-        const res = await fetch("/api/menu");
-        const json = await safeReadJson(res);
-        if (res.ok && json.success) {
-          setDaftarMenu(json.data || []);
-        }
-      } catch {
-        setErrorAddon("Gagal memuat daftar menu.");
-      } finally {
-        setLoadingMenu(false);
-      }
-    }
-  };
-
-  const ubahQtyAddon = (menuId: string, delta: number) => {
-    setQtyAddon((prev) => {
-      const next = Math.max(0, (prev[menuId] || 0) + delta);
-      if (next === 0) {
-        const copy = { ...prev };
-        delete copy[menuId];
-        return copy;
-      }
-      return { ...prev, [menuId]: next };
-    });
-  };
-
-  const menuTersaring = useMemo(() => {
-    if (!cariMenu.trim()) return daftarMenu;
-    return daftarMenu.filter((m) =>
-      m.namaMenu.toLowerCase().includes(cariMenu.toLowerCase()),
-    );
-  }, [daftarMenu, cariMenu]);
-
-  const totalItemAddon = useMemo(
-    () => Object.values(qtyAddon).reduce((a, b) => a + b, 0),
-    [qtyAddon],
-  );
-
-  const totalHargaAddon = useMemo(
-    () =>
-      Object.entries(qtyAddon).reduce((sum, [id, qty]) => {
-        const item = daftarMenu.find((m) => m.id === id);
-        return sum + (item ? item.harga * qty : 0);
-      }, 0),
-    [qtyAddon, daftarMenu],
-  );
-
-  const handleKirimAddon = async () => {
-    if (totalItemAddon === 0) {
-      setErrorAddon("Pilih minimal 1 menu tambahan terlebih dahulu.");
-      return;
-    }
-
-    setSubmittingAddon(true);
-    setErrorAddon(null);
-    setSuksesAddon(null);
-
-    const items = Object.entries(qtyAddon).map(([menuId, jumlah]) => ({
-      menuId,
-      jumlah,
-      catatanKhusus: catatanAddon[menuId]?.trim() || undefined,
-    }));
-
+  const handleBayarQrisSekarang = async () => {
+    if (!reservasi) return;
+    setPayingQris(true);
+    setPaymentMessage(null);
     try {
-      const res = await fetch(
-        `/api/reservasi/${encodeURIComponent(kode)}/addon`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ items }),
+      const snapRes = await fetch("/api/midtrans/snap", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "RESERVASI",
+          kodeBooking: reservasi.kodeBooking,
+          reservationId: reservasi.id,
+        }),
+      });
+      const snapJson = await safeReadJson(snapRes);
+      if (!snapRes.ok || !snapJson.success || !snapJson.data?.token) {
+        throw new Error(
+          snapJson.error || "Gagal membuat token pembayaran QRIS Midtrans.",
+        );
+      }
+
+      const orderId: string = snapJson.data.orderId;
+      await ensureMidtransSnapLoaded();
+      if (!window.snap || typeof window.snap.pay !== "function") {
+        throw new Error("Midtrans Snap belum siap.");
+      }
+
+      window.snap.pay(snapJson.data.token, {
+        onSuccess: async (result) => {
+          try {
+            const confirmRes = await fetch("/api/midtrans/confirm", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                orderId: result?.order_id || orderId,
+                mode: "RESERVASI",
+                kodeBooking: reservasi.kodeBooking,
+                reservationId: reservasi.id,
+              }),
+            });
+            const confirmJson = await safeReadJson(confirmRes);
+            if (!confirmRes.ok || !confirmJson.success) {
+              throw new Error(
+                confirmJson.error || "Gagal memverifikasi pembayaran.",
+              );
+            }
+            if (confirmJson.data) {
+              setReservasi(confirmJson.data);
+            } else {
+              await fetchDetailReservasi();
+            }
+            setPaymentMessage({
+              type: "success",
+              text: "Pembayaran QRIS berhasil! Status reservasi kini LUNAS.",
+            });
+          } catch (err: unknown) {
+            const msg =
+              err instanceof Error
+                ? err.message
+                : "Gagal memperbarui status pembayaran.";
+            setPaymentMessage({ type: "error", text: msg });
+          } finally {
+            setPayingQris(false);
+          }
         },
-      );
-
-      const json = await safeReadJson(res);
-      if (!res.ok || !json.success) {
-        throw new Error(json.error || "Gagal menambahkan pesanan.");
-      }
-
-      // Perbarui state struk secara real-time dari response server
-      if (json.data?.reservasi) {
-        setReservasi(json.data.reservasi);
-      } else {
-        await fetchDetailReservasi();
-      }
-
-      setSuksesAddon(
-        "Menu tambahan berhasil dimasukkan dan total tagihan diperbarui!",
-      );
-      setTimeout(() => {
-        setModalAddonBuka(false);
-        setSuksesAddon(null);
-      }, 1000);
-    } catch (err: any) {
-      setErrorAddon(
-        err.message || "Terjadi kesalahan saat menyimpan pesanan tambahan.",
-      );
-    } finally {
-      setSubmittingAddon(false);
+        onPending: () => {
+          setPaymentMessage({
+            type: "error",
+            text: "Pembayaran QRIS masih berstatus pending.",
+          });
+          setPayingQris(false);
+        },
+        onError: () => {
+          setPaymentMessage({
+            type: "error",
+            text: "Pembayaran QRIS gagal diproses oleh Midtrans.",
+          });
+          setPayingQris(false);
+        },
+        onClose: () => {
+          setPayingQris(false);
+        },
+      });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : "Gagal memulai pembayaran QRIS.";
+      setPaymentMessage({ type: "error", text: msg });
+      setPayingQris(false);
     }
   };
 
@@ -331,37 +388,80 @@ function KontenStrukReservasi() {
   }
 
   const isLunas = reservasi.statusPembayaran === "LUNAS";
-  const bisaTambahAddon =
+  const isAktif =
     reservasi.statusReservasi !== "DIBATALKAN" &&
     reservasi.statusReservasi !== "SELESAI";
+  const bisaTambahAddon = isLunas && isAktif;
+  const bisaBayarQris = !isLunas && isAktif && Number(reservasi.totalBayar) > 0;
   const viewMeja = getKeteranganViewMeja(reservasi.meja);
   const zonaRuangan = getLabelRuangan(reservasi.meja.ruangan);
 
+  const dashboardHref =
+    viewerRole === "ADMIN"
+      ? "/admin"
+      : viewerRole === "STAF"
+        ? "/staff/dashboard"
+        : "/dashboard";
+
   return (
-    <div className="min-h-screen bg-[#FFFDF7] text-neutral-900 py-8 px-4 sm:px-6">
+    <div className="min-h-screen bg-[#FFFDF7] text-neutral-900 py-5 px-3 sm:py-8 sm:px-6 print:bg-white print:py-0 print:px-0">
+      <Script
+        src={MIDTRANS_SNAP_JS_URL}
+        data-client-key={process.env.NEXT_PUBLIC_MIDTRANS_CLIENT_KEY || ""}
+        strategy="afterInteractive"
+      />
+
       <div className="mx-auto max-w-3xl space-y-5">
-        {/* Bar Navigasi Atas (disembunyikan saat print) */}
-        <div className="flex items-center justify-between gap-3 print:hidden">
-          <Link
-            href="/reservasi"
-            className="inline-flex items-center gap-1.5 text-sm font-semibold text-neutral-600 hover:text-neutral-900 transition"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            <span>Buat Reservasi Lain</span>
-          </Link>
+        {/* Bar Navigasi Atas (sejajar penuh dengan kartu struk, disembunyikan saat print) */}
+        <div className="flex w-full items-center justify-between gap-3 print:hidden">
+          {isLoggedIn ? (
+            <Link
+              href={dashboardHref}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-neutral-300 bg-white px-3.5 py-2 text-xs font-semibold text-neutral-700 hover:border-amber-400 hover:text-amber-700 transition"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              <span>Dashboard Saya</span>
+            </Link>
+          ) : (
+            <Link
+              href="/"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-neutral-300 bg-white px-3.5 py-2 text-xs font-semibold text-neutral-700 hover:border-amber-400 hover:text-amber-700 transition"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              <span>Kembali ke Beranda</span>
+            </Link>
+          )}
 
           <button
             type="button"
             onClick={() => window.print()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-neutral-300 bg-white px-3.5 py-2 text-xs font-semibold text-neutral-700 hover:bg-neutral-50 transition"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-neutral-300 bg-white px-3.5 py-2 text-xs font-semibold text-neutral-700 hover:bg-neutral-50 transition cursor-pointer"
           >
             <Printer className="h-4 w-4" />
             <span>Cetak Struk</span>
           </button>
         </div>
 
+        {/* Notifikasi Pembayaran QRIS */}
+        {paymentMessage && (
+          <div
+            className={`rounded-xl border p-4 text-xs font-medium flex items-center gap-2 print:hidden ${
+              paymentMessage.type === "success"
+                ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                : "border-rose-200 bg-rose-50 text-rose-700"
+            }`}
+          >
+            {paymentMessage.type === "success" ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+            ) : (
+              <AlertCircle className="h-4 w-4 shrink-0" />
+            )}
+            <span>{paymentMessage.text}</span>
+          </div>
+        )}
+
         {/* Kartu Struk Digital Reservasi */}
-        <article className="rounded-2xl border border-neutral-200 bg-white shadow-sm overflow-hidden">
+        <article className="rounded-2xl border border-neutral-200 bg-white shadow-sm overflow-hidden print:shadow-none print:border-neutral-300">
           {/* Header Status Pembayaran */}
           <div
             className={`border-b border-neutral-100 px-6 py-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
@@ -389,9 +489,7 @@ function KontenStrukReservasi() {
                   Struk Digital Resmi · Elevenicious
                 </p>
                 <h1 className="text-xl font-extrabold text-neutral-900">
-                  {isLunas
-                    ? "Reservasi Terkonfirmasi"
-                    : "Menunggu Pembayaran di Kasir"}
+                  {isLunas ? "Reservasi Terkonfirmasi" : "Menunggu Pembayaran"}
                 </h1>
               </div>
             </div>
@@ -409,7 +507,7 @@ function KontenStrukReservasi() {
                 ) : (
                   <Clock className="h-3.5 w-3.5" />
                 )}
-                {isLunas ? "LUNAS" : "BELUM BAYAR · KASIR"}
+                {isLunas ? "LUNAS (PAID)" : "BELUM BAYAR"}
               </span>
             </div>
           </div>
@@ -444,7 +542,58 @@ function KontenStrukReservasi() {
           </div>
 
           {/* Informasi Pemesan, Jadwal, dan Meja + View */}
-          <div className="p-6 space-y-6">
+          <div className="p-4 sm:p-6 space-y-6">
+            {/* Kartu Pembayaran QRIS Utama (khusus status BELUM BAYAR agar menonjol & nyaman di layar HP) */}
+            {bisaBayarQris && (
+              <div className="rounded-2xl border-2 border-amber-300 bg-gradient-to-br from-amber-50 via-white to-amber-50/70 p-4 sm:p-5 print:hidden">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex flex-col sm:flex-row items-center sm:items-start gap-3.5 text-center sm:text-left">
+                    <div className="h-20 w-20 sm:h-16 sm:w-16 rounded-2xl bg-white border-2 border-amber-200 shadow-xs flex flex-col items-center justify-center shrink-0">
+                      <QrCode className="h-11 w-11 sm:h-9 sm:w-9 text-neutral-900" />
+                      <span className="text-[9px] font-extrabold tracking-widest text-amber-700 uppercase mt-0.5">
+                        QRIS
+                      </span>
+                    </div>
+                    <div className="space-y-1">
+                      <span className="inline-block rounded-md bg-neutral-900 px-2 py-0.5 text-[10px] font-bold tracking-wide text-white">
+                        MENUNGGU PEMBAYARAN QRIS
+                      </span>
+                      <p className="text-base sm:text-lg font-extrabold text-neutral-900">
+                        Total Tagihan:{" "}
+                        <span className="text-amber-600 tabular-nums">
+                          {rupiah.format(Number(reservasi.totalBayar))}
+                        </span>
+                      </p>
+                      <p className="text-xs text-neutral-600 leading-relaxed">
+                        Scan via GoPay, ShopeePay, OVO, DANA, atau Mobile
+                        Banking. Status langsung menjadi <strong>LUNAS</strong>{" "}
+                        otomatis.
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={payingQris}
+                    onClick={handleBayarQrisSekarang}
+                    className="w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-amber-500 px-5 py-3 text-sm font-bold text-white shadow-md shadow-amber-500/20 hover:bg-amber-600 disabled:opacity-50 transition cursor-pointer shrink-0"
+                  >
+                    {payingQris ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        Membuka QRIS...
+                      </>
+                    ) : (
+                      <>
+                        <QrCode className="h-4 w-4" />
+                        Bayar via QRIS Sekarang
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-5 text-sm">
               {/* Info Pemesan & Jadwal */}
               <div className="space-y-3">
@@ -542,34 +691,45 @@ function KontenStrukReservasi() {
 
               {reservasi.detailMenu.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-neutral-200 py-5 px-4 text-center text-xs text-neutral-500">
-                  Belum ada menu yang dipesan. Klik tombol &ldquo;Tambah Pesanan
-                  (Add-On)&rdquo; di bawah untuk menambah hidangan ke meja Anda.
+                  Belum ada menu yang dipesan.
                 </div>
               ) : (
                 <div className="divide-y divide-neutral-100 rounded-xl border border-neutral-200/80 overflow-hidden">
-                  {reservasi.detailMenu.map((item) => (
-                    <div
-                      key={item.id}
-                      className="flex items-start justify-between gap-3 px-4 py-3 bg-white text-sm"
-                    >
-                      <div className="min-w-0">
-                        <p className="font-semibold text-neutral-900">
-                          <span className="tabular-nums text-amber-700 mr-1.5">
-                            {item.jumlah}×
-                          </span>
-                          {item.menu?.namaMenu}
-                        </p>
-                        {item.catatanKhusus && (
-                          <p className="text-xs text-neutral-500 mt-0.5">
-                            {item.catatanKhusus}
-                          </p>
-                        )}
+                  {reservasi.detailMenu.map((item) => {
+                    const { isAddon, catatanBersih } = parseCatatanMenu(
+                      item.catatanKhusus,
+                    );
+                    return (
+                      <div
+                        key={item.id}
+                        className="flex items-start justify-between gap-3 px-4 py-3 bg-white text-sm"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="font-semibold text-neutral-900">
+                              <span className="tabular-nums text-amber-700 mr-1.5">
+                                {item.jumlah}×
+                              </span>
+                              {item.menu?.namaMenu}
+                            </p>
+                            {isAddon && (
+                              <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-800">
+                                Add-On
+                              </span>
+                            )}
+                          </div>
+                          {catatanBersih && (
+                            <p className="text-xs text-neutral-500 mt-0.5">
+                              Catatan: {catatanBersih}
+                            </p>
+                          )}
+                        </div>
+                        <span className="font-bold text-neutral-900 tabular-nums shrink-0">
+                          {rupiah.format(Number(item.subtotal))}
+                        </span>
                       </div>
-                      <span className="font-bold text-neutral-900 tabular-nums shrink-0">
-                        {rupiah.format(Number(item.subtotal))}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
@@ -577,7 +737,7 @@ function KontenStrukReservasi() {
               <div className="mt-4 flex items-center justify-between rounded-xl bg-neutral-900 px-5 py-4 text-white">
                 <div>
                   <p className="text-xs text-neutral-300">
-                    Total Pembayaran ({isLunas ? "Lunas" : "Tagihan Kasir"})
+                    Total Pembayaran ({isLunas ? "Lunas" : "Tagihan Aktif"})
                   </p>
                   <p
                     className={`text-[11px] font-medium ${
@@ -585,8 +745,8 @@ function KontenStrukReservasi() {
                     }`}
                   >
                     {isLunas
-                      ? "Sudah termasuk konfirmasi meja"
-                      : "Meja sudah terkunci · Lunasi di meja kasir saat tiba"}
+                      ? "Sudah terverifikasi lunas termasuk konfirmasi meja & add-on"
+                      : "Selesaikan via QRIS Midtrans atau bayar di kasir restoran saat tiba"}
                   </p>
                 </div>
                 <span className="text-xl font-extrabold tabular-nums">
@@ -595,9 +755,8 @@ function KontenStrukReservasi() {
               </div>
             </div>
 
-            {/* Aturan Pembatalan (No-Cancel Policy) & Tombol Add-On */}
+            {/* Aturan Pembatalan (No-Cancel Policy) & Tombol Add-On / QRIS */}
             <div className="border-t border-neutral-100 pt-5 space-y-4 print:hidden">
-              {/* Karena status LUNAS, tombol Cancel disembunyikan/dinonaktifkan sesuai aturan */}
               {isLunas && (
                 <div className="rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-3 flex items-start gap-2.5 text-xs text-neutral-600">
                   <ShieldAlert className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
@@ -606,207 +765,70 @@ function KontenStrukReservasi() {
                       Kebijakan No-Cancel:
                     </span>{" "}
                     Reservasi yang sudah berstatus <strong>LUNAS</strong> tidak
-                    dapat dibatalkan. Anda tetap dapat menambahkan pesanan menu
-                    baru (Add-On) untuk meja ini.
+                    dapat dibatalkan. Anda dapat menambahkan menu baru melalui
+                    tombol <strong>Tambah Menu (Add-On)</strong> dengan meja dan
+                    jam yang tetap terkunci.
                   </div>
                 </div>
               )}
 
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-                {/* Hanya tampilkan tombol Batalkan jika BELUM LUNAS */}
                 {!isLunas && reservasi.statusReservasi !== "DIBATALKAN" ? (
-                  <button
-                    type="button"
-                    disabled
-                    className="rounded-xl border border-neutral-200 px-4 py-2.5 text-xs font-semibold text-neutral-400 cursor-not-allowed"
-                  >
-                    Batalkan Reservasi
-                  </button>
+                  <p className="text-xs text-neutral-500">
+                    Ingin melunasi sekarang atau membayar di meja kasir nanti?
+                  </p>
                 ) : (
                   <div className="text-xs text-neutral-400">
                     Tunjukkan kode booking ini kepada resepsionis saat tiba.
                   </div>
                 )}
 
-                {bisaTambahAddon && (
-                  <button
-                    type="button"
-                    onClick={bukaModalAddon}
-                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-amber-500 px-5 py-3 text-sm font-bold text-white shadow-sm hover:bg-amber-600 transition cursor-pointer"
+                <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center justify-end gap-2.5 w-full sm:w-auto">
+                  <Link
+                    href="/reservasi"
+                    className="w-full sm:w-auto inline-flex items-center justify-center rounded-xl border border-neutral-300 bg-white px-4 py-3 text-sm font-semibold text-neutral-700 hover:bg-neutral-50 hover:border-neutral-400 transition"
                   >
-                    <Plus className="h-4 w-4" />
-                    Tambah Pesanan (Add-On)
-                  </button>
-                )}
+                    Buat Reservasi Lain
+                  </Link>
+
+                  {bisaBayarQris && (
+                    <button
+                      type="button"
+                      disabled={payingQris}
+                      onClick={handleBayarQrisSekarang}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-amber-500 px-5 py-3 text-sm font-bold text-white shadow-sm hover:bg-amber-600 disabled:opacity-50 transition cursor-pointer"
+                    >
+                      {payingQris ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          Membuka QRIS...
+                        </>
+                      ) : (
+                        <>
+                          <QrCode className="h-4 w-4" />
+                          Bayar Sekarang via QRIS
+                        </>
+                      )}
+                    </button>
+                  )}
+
+                  {bisaTambahAddon && (
+                    <Link
+                      href={`/reservasi?mode=addon&reservationId=${encodeURIComponent(
+                        reservasi.id,
+                      )}`}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-amber-500 px-5 py-3 text-sm font-bold text-white shadow-sm hover:bg-amber-600 transition"
+                    >
+                      <Plus className="h-4 w-4" />
+                      Tambah Menu (Add-On)
+                    </Link>
+                  )}
+                </div>
               </div>
             </div>
           </div>
         </article>
       </div>
-
-      {/* Modal Tambah Pesanan (Add-On) */}
-      {modalAddonBuka && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-2xl max-h-[90vh] flex flex-col">
-            <div className="flex items-center justify-between pb-3 border-b border-neutral-100">
-              <div>
-                <h3 className="text-lg font-extrabold text-neutral-900">
-                  Tambah Pesanan (Add-On)
-                </h3>
-                <p className="text-xs text-neutral-500">
-                  Meja {reservasi.meja.nomorMeja} · Kode{" "}
-                  <span className="font-mono font-semibold text-amber-700">
-                    {reservasi.kodeBooking}
-                  </span>
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setModalAddonBuka(false)}
-                className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700"
-                aria-label="Tutup modal"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            {/* Pencarian Menu di Modal */}
-            <div className="relative mt-3">
-              <Search className="h-4 w-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                placeholder="Cari menu yang ingin ditambahkan..."
-                value={cariMenu}
-                onChange={(e) => setCariMenu(e.target.value)}
-                className="w-full rounded-xl border border-neutral-200 bg-neutral-50 pl-9 pr-3 py-2 text-xs text-neutral-900 focus:border-amber-500 focus:bg-white focus:outline-none"
-              />
-            </div>
-
-            {errorAddon && (
-              <div className="mt-3 rounded-xl bg-rose-50 border border-rose-200 p-3 text-xs text-rose-700">
-                {errorAddon}
-              </div>
-            )}
-            {suksesAddon && (
-              <div className="mt-3 rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-700 font-semibold">
-                {suksesAddon}
-              </div>
-            )}
-
-            {/* Daftar Pilihan Menu */}
-            <div className="mt-3 space-y-2.5 overflow-y-auto flex-1 pr-1">
-              {loadingMenu ? (
-                <div className="py-8 text-center text-xs text-neutral-500">
-                  <Loader2 className="h-5 w-5 animate-spin mx-auto mb-2 text-amber-500" />
-                  Memuat daftar menu...
-                </div>
-              ) : menuTersaring.length === 0 ? (
-                <p className="py-8 text-center text-xs text-neutral-500">
-                  Menu tidak ditemukan.
-                </p>
-              ) : (
-                menuTersaring.map((menu) => {
-                  const qty = qtyAddon[menu.id] || 0;
-                  return (
-                    <div
-                      key={menu.id}
-                      className={`rounded-xl border p-3 transition ${
-                        qty > 0
-                          ? "border-amber-400 bg-amber-50/40"
-                          : "border-neutral-200 bg-white"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <p className="text-sm font-bold text-neutral-900 truncate">
-                            {menu.namaMenu}
-                          </p>
-                          <p className="text-xs font-semibold text-amber-700 tabular-nums">
-                            {rupiah.format(menu.harga)}
-                          </p>
-                        </div>
-
-                        <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => ubahQtyAddon(menu.id, -1)}
-                            disabled={qty === 0}
-                            className="h-7 w-7 rounded-lg border border-neutral-300 bg-white flex items-center justify-center text-neutral-700 hover:bg-neutral-100 disabled:opacity-30"
-                          >
-                            <Minus className="h-3.5 w-3.5" />
-                          </button>
-                          <span className="w-5 text-center text-sm font-bold tabular-nums">
-                            {qty}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => ubahQtyAddon(menu.id, 1)}
-                            className="h-7 w-7 rounded-lg bg-amber-500 text-white flex items-center justify-center hover:bg-amber-600"
-                          >
-                            <Plus className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
-
-                      {qty > 0 && (
-                        <input
-                          type="text"
-                          placeholder="Catatan khusus (opsional)"
-                          value={catatanAddon[menu.id] || ""}
-                          onChange={(e) =>
-                            setCatatanAddon((prev) => ({
-                              ...prev,
-                              [menu.id]: e.target.value,
-                            }))
-                          }
-                          className="mt-2 w-full rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 text-xs text-neutral-800 focus:border-amber-500 focus:outline-none"
-                        />
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </div>
-
-            {/* Footer Modal Add-On */}
-            <div className="mt-4 border-t border-neutral-100 pt-3">
-              <div className="flex items-center justify-between text-sm mb-3">
-                <span className="text-neutral-600">
-                  Tambahan ({totalItemAddon} item):
-                </span>
-                <span className="font-extrabold text-neutral-900 tabular-nums">
-                  {rupiah.format(totalHargaAddon)}
-                </span>
-              </div>
-
-              <div className="flex gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setModalAddonBuka(false)}
-                  className="flex-1 rounded-xl border border-neutral-200 py-2.5 text-xs font-semibold text-neutral-700 hover:bg-neutral-50"
-                >
-                  Batal
-                </button>
-                <button
-                  type="button"
-                  disabled={totalItemAddon === 0 || submittingAddon}
-                  onClick={handleKirimAddon}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-500 py-2.5 text-xs font-bold text-white hover:bg-amber-600 disabled:opacity-50 transition cursor-pointer"
-                >
-                  {submittingAddon ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      Menyimpan...
-                    </>
-                  ) : (
-                    "Simpan Tambahan Menu"
-                  )}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
